@@ -395,7 +395,7 @@ AudioSynth::AudioSynth(int r) : rate(r) {
     knL1.Set(72, 4, fs); knL2.Set(230, 3, fs); knR1.Set(72, 4, fs); knR2.Set(230, 3, fs);
     absBP.Set(950, 5, fs); impT1.Set(48, 5, fs); impT2.Set(96, 4, fs); impCr.Set(1500, 0.8f, fs);
     scrBP.Set(900, 1.5f, fs); clk1.Set(140, 6, fs); clk2.Set(480, 8, fs);
-    roughAM.Set(10, fs); gust.Set(0.5f, fs); scrAM.Set(40, fs); absGate.Set(120, fs); gravAM.Set(25, fs);
+    roughAM.Set(10, fs); gust.Set(0.2f, fs); scrAM.Set(40, fs); absGate.Set(120, fs); gravAM.Set(25, fs);
     ngRough = NG(170 * 1.1f); ngScr = NG(900 / 1.5f * 1.57f); ngCr = NG(1500 / 0.8f * 1.57f); ngGrav = NG(900 / 1.2f * 1.57f);
 }
 
@@ -739,7 +739,8 @@ void AudioSynth::Tyres(float& L, float& R) {
 
 void AudioSynth::Ambient(float& L, float& R) {
     const float nl = nL.N(), nr = nR.N();
-    const float ro = road.Next(), wi = wind.Next() * Clampf(1 + 60 * gust.Tick(nl), 0.6f, 1.4f);
+    // gusts: subtle and slow. A closed GT3 cabin barely buffets; +-40% at 0.5 Hz read as a repeating "whoop".
+    const float ro = road.Next(), wi = wind.Next() * Clampf(1 + 15 * gust.Tick(nl), 0.92f, 1.08f);
     float l = 0, r = 0;
     // a mono recording is read twice, half a loop apart, so left and right stay decorrelated
     if (bank && bank->road.n) {
