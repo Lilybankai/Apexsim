@@ -1,0 +1,49 @@
+#include "settings.h"
+#include "../core/ini.h"
+
+static void BindAxis(Ini& ini, const char* name, AxisBind& b, bool load) {
+    std::string s = std::string("bind.") + name;
+    if (load) b.device = ini.GetS(s, "device", b.device); else ini.SetS(s, "device", b.device);
+    ini.Bind(s, "axis", b.axis, load); ini.Bind(s, "rest", b.rest, load); ini.Bind(s, "full", b.full, load);
+}
+static void BindBtn(Ini& ini, const char* name, ButtonBind& b, bool load) {
+    std::string s = std::string("bind.") + name;
+    if (load) b.device = ini.GetS(s, "device", b.device); else ini.SetS(s, "device", b.device);
+    ini.Bind(s, "button", b.button, load);
+}
+
+static void BindAll(Ini& ini, AppSettings& a, bool load) {
+    auto& d = a.disp; const char* s = "display";
+    ini.Bind(s, "mode", d.mode, load); ini.Bind(s, "screenWidthCm", d.screenWidthCm, load); ini.Bind(s, "screenHeightCm", d.screenHeightCm, load);
+    ini.Bind(s, "bezelCm", d.bezelCm, load); ini.Bind(s, "distanceCm", d.distanceCm, load); ini.Bind(s, "sideAngleDeg", d.sideAngleDeg, load);
+    ini.Bind(s, "fovScale", d.fovScale, load); ini.Bind(s, "vsync", d.vsync, load); ini.Bind(s, "msaa", d.msaa, load);
+    ini.Bind(s, "fullscreen", d.fullscreen, load);
+    ini.Bind(s, "seatX", d.seatX, load); ini.Bind(s, "seatY", d.seatY, load); ini.Bind(s, "seatZ", d.seatZ, load);
+    ini.Bind(s, "headMotion", d.headMotion, load); ini.Bind(s, "exposure", d.exposure, load);
+
+    auto& c = a.ctl; s = "controls";
+    ini.Bind(s, "wheelBaseRotation", c.wheelBaseRotation, load); ini.Bind(s, "pedalDeadzone", c.pedalDeadzone, load);
+    ini.Bind(s, "brakeGamma", c.brakeGamma, load);
+    if (load) c.ffbDeviceMatch = ini.GetS(s, "ffbDeviceMatch", c.ffbDeviceMatch); else ini.SetS(s, "ffbDeviceMatch", c.ffbDeviceMatch);
+    BindAxis(ini, "steer", c.steer, load); BindAxis(ini, "throttle", c.throttle, load);
+    BindAxis(ini, "brake", c.brake, load); BindAxis(ini, "clutch", c.clutch, load);
+    BindBtn(ini, "shiftUp", c.shiftUp, load); BindBtn(ini, "shiftDown", c.shiftDown, load); BindBtn(ini, "reset", c.resetCar, load);
+    BindBtn(ini, "absUp", c.absUp, load); BindBtn(ini, "absDown", c.absDown, load);
+    BindBtn(ini, "tcUp", c.tcUp, load); BindBtn(ini, "tcDown", c.tcDown, load);
+
+    auto& f = a.ffb; s = "ffb";
+    ini.Bind(s, "gain", f.gain, load); ini.Bind(s, "refNm", f.refNm, load); ini.Bind(s, "road", f.road, load);
+    ini.Bind(s, "kerbs", f.kerbs, load); ini.Bind(s, "slips", f.slips, load); ini.Bind(s, "abs", f.abs, load);
+    ini.Bind(s, "lockups", f.lockups, load); ini.Bind(s, "wheelspin", f.wheelspin, load); ini.Bind(s, "engine", f.engine, load);
+    ini.Bind(s, "centerBoost", f.centerBoost, load);
+    ini.Bind(s, "minimumDamper", f.minimumDamper, load); ini.Bind(s, "damperGain", f.damperGain, load); ini.Bind(s, "dynamicDamping", f.dynamicDamping, load);
+    ini.Bind(s, "lowSpeedDamping", f.lowSpeedDamping, load); ini.Bind(s, "hsDamping", f.hsDamping, load);
+    ini.Bind(s, "softLock", f.softLock, load); ini.Bind(s, "masterLimit", f.masterLimit, load);
+    ini.Bind(s, "dirSign", f.dirSign, load); ini.Bind(s, "enabled", f.enabled, load);
+
+    s = "car";
+    ini.Bind(s, "absLevel", a.absLevel, load); ini.Bind(s, "tcLevel", a.tcLevel, load); ini.Bind(s, "brakeBias", a.brakeBias, load);
+}
+
+void AppSettings::Load() { Ini ini; if (ini.Load(UserDir() + "apexsim.ini")) BindAll(ini, *this, true); }
+void AppSettings::Save() const { Ini ini; BindAll(ini, const_cast<AppSettings&>(*this), false); ini.Save(UserDir() + "apexsim.ini"); }

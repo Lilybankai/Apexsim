@@ -1,0 +1,203 @@
+#include "track.h"
+#include <cmath>
+#include <cfloat>
+#include <cstdint>
+
+const SurfaceProps& GetSurface(int s) {
+    static const SurfaceProps k[SURF_COUNT] = {
+        {1.00, 0.000, 0.0006, 1.5},  // asphalt
+        {0.95, 0.002, 0.0040, 0.25}, // kerb
+        {0.55, 0.060, 0.0150, 0.9},  // grass
+        {0.45, 0.250, 0.0200, 0.4},  // gravel
+        {0.60, 0.080, 0.0150, 0.7},  // dirt
+    };
+    return k[Clamp(s, 0, SURF_COUNT - 1)];
+}
+
+static double Hash2(int x, int z) {
+    uint32_t h = (uint32_t)x * 374761393u + (uint32_t)z * 668265263u;
+    h = (h ^ (h >> 13)) * 1274126177u; h ^= h >> 16;
+    return (h & 0xFFFFFF) / (double)0xFFFFFF * 2.0 - 1.0;
+}
+static double ValueNoise(double x, double z) {
+    double fx = std::floor(x), fz = std::floor(z);
+    int ix = (int)fx, iz = (int)fz;
+    double u = x - fx, v = z - fz;
+    u = u * u * (3 - 2 * u); v = v * v * (3 - 2 * v);
+    double a = Hash2(ix, iz), b = Hash2(ix + 1, iz), c = Hash2(ix, iz + 1), d = Hash2(ix + 1, iz + 1);
+    return Lerp(Lerp(a, b, u), Lerp(c, d, u), v);
+}
+double RoadNoise(double x, double z, double scale) {
+    double s = 1.0 / scale;
+    return 0.7 * ValueNoise(x * s, z * s) + 0.3 * ValueNoise(x * s * 2.7 + 17.3, z * s * 2.7 - 9.1);
+}
+
+void Track::Finalize() {
+    size_t n = pts.size();
+    double s = 0;
+    for (size_t i = 0; i < n; i++) {
+        pts[i].s = s;
+        const V3& a = pts[i].p; const V3& b = pts[(i + 1) % n].p;
+        V3 d{b.x - a.x, 0, b.z - a.z};
+        s += Len(V3{b.x - a.x, b.y - a.y, b.z - a.z});
+        pts[i].fwd = Norm(d);
+        pts[i].right = Cross(V3{0, 1, 0}, pts[i].fwd);
+    }
+    length = s;
+    // signed curvature over a +-6 point window (heading change / distance)
+    curv.assign(n, 0.0);
+    for (int i = 0; i < (int)n; i++) {
+        int a = (i - 6 + (int)n) % (int)n, b = (i + 6) % (int)n;
+        double ha = std::atan2(pts[a].fwd.x, pts[a].fwd.z), hb = std::atan2(pts[b].fwd.x, pts[b].fwd.z);
+        double dh = std::remainder(hb - ha, 2 * kPi);
+        double ds = pts[b].s - pts[a].s; if (ds <= 0) ds += s;
+        curv[i] = dh / std::max(1.0, ds);
+    }
+    // spatial grid of segments (padded by max reach so off-track queries still find the nearest segment)
+    double mnx = DBL_MAX, mnz = DBL_MAX, mxx = -DBL_MAX, mxz = -DBL_MAX;
+    for (auto& p : pts) { mnx = std::min(mnx, p.p.x); mnz = std::min(mnz, p.p.z); mxx = std::max(mxx, p.p.x); mxz = std::max(mxz, p.p.z); }
+    const double pad = 400;
+    minX_ = mnx - pad; minZ_ = mnz - pad;
+    nx_ = (int)((mxx - mnx + 2 * pad) / cellSize_) + 1;
+    nz_ = (int)((mxz - mnz + 2 * pad) / cellSize_) + 1;
+    grid_.assign((size_t)nx_ * nz_, {});
+    const double reach = 60; // segments are registered in all cells within this distance
+    for (int i = 0; i < (int)n; i++) {
+        const V3& a = pts[i].p; const V3& b = pts[(i + 1) % n].p;
+        int x0 = (int)((std::min(a.x, b.x) - reach - minX_) / cellSize_), x1 = (int)((std::max(a.x, b.x) + reach - minX_) / cellSize_);
+        int z0 = (int)((std::min(a.z, b.z) - reach - minZ_) / cellSize_), z1 = (int)((std::max(a.z, b.z) + reach - minZ_) / cellSize_);
+        for (int z = std::max(0, z0); z <= std::min(nz_ - 1, z1); z++)
+            for (int x = std::max(0, x0); x <= std::min(nx_ - 1, x1); x++) grid_[(size_t)z * nx_ + x].segs.push_back(i);
+    }
+}
+
+// Squared horizontal distance from (x,z) to segment i; u = 0..1 along, t = signed lateral (+ right).
+double Track::ProjectSeg(int i, double x, double z, double& t, double& u) const {
+    const TrackPoint& A = pts[i]; const TrackPoint& B = pts[(i + 1) % pts.size()];
+    double dx = B.p.x - A.p.x, dz = B.p.z - A.p.z, L2 = dx * dx + dz * dz;
+    u = L2 > 0 ? Clamp(((x - A.p.x) * dx + (z - A.p.z) * dz) / L2, 0.0, 1.0) : 0.0;
+    double px = A.p.x + dx * u, pz = A.p.z + dz * u;
+    double ex = x - px, ez = z - pz;
+    // right vector = cross(up, fwd) = (fwd.z, 0, -fwd.x)
+    double L = std::sqrt(L2); double rx = dz / L, rz = -dx / L;
+    t = ex * rx + ez * rz;
+    return ex * ex + ez * ez;
+}
+
+GroundHit Track::Query(double x, double z, int hint) const {
+    GroundHit g;
+    g.h = groundY;
+    int n = (int)pts.size();
+    int best = -1; double bestD = DBL_MAX, bestT = 0, bestU = 0;
+    auto test = [&](int i) { double t, u, d = ProjectSeg(i, x, z, t, u); if (d < bestD) { bestD = d; best = i; bestT = t; bestU = u; } };
+    if (hint >= 0) for (int k = -3; k <= 3; k++) test(((hint + k) % n + n) % n);
+    if (hint < 0 || bestD > 25.0) {
+        int cx = (int)((x - minX_) / cellSize_), cz = (int)((z - minZ_) / cellSize_);
+        if (cx >= 0 && cz >= 0 && cx < nx_ && cz < nz_) for (int i : grid_[(size_t)cz * nx_ + cx].segs) test(i);
+    }
+    if (best < 0) return g;
+    const TrackPoint& A = pts[best]; const TrackPoint& B = pts[(best + 1) % n];
+    double hw = Lerp(A.halfWidth, B.halfWidth, bestU);
+    double bank = Lerp(A.bank, B.bank, bestU);
+    double kL = Lerp(A.kerbL, B.kerbL, bestU), kR = Lerp(A.kerbR, B.kerbR, bestU);
+    double cy = Lerp(A.p.y, B.p.y, bestU);
+    g.seg = best; g.t = bestT; g.s = A.s + bestU * Len(B.p - A.p);
+    double at = std::fabs(bestT);
+    double kerbW = bestT > 0 ? kR : kL;
+    // Road surface: centre height + banking. Off the road, blend down to terrain over 6 m.
+    double roadH = cy - std::tan(bank) * bestT;
+    double edge = hw + kerbW;
+    if (at <= hw) g.surface = SURF_ASPHALT;
+    else if (at <= edge) {
+        g.surface = SURF_KERB;
+        // raised kerb profile: up to 25 mm, ramped
+        double k = (at - hw) / std::max(0.05, kerbW);
+        roadH += 0.025 * std::sin(Clamp(k, 0.0, 1.0) * kPi * 0.5 + 0.3);
+    } else g.surface = SURF_GRASS;
+    double blend = Smoothstep(edge, edge + 6.0, at);
+    g.h = roadH * (1 - blend) + groundY * blend;
+    // Normal from finite differences of the analytic surface (cheap enough at 4 kHz * 4 wheels).
+    V3 f = A.fwd, r = A.right;
+    double slopeF = (B.p.y - A.p.y) / std::max(0.1, Len(V3{B.p.x - A.p.x, 0, B.p.z - A.p.z}));
+    double slopeR = -std::tan(bank) * (1 - blend);
+    V3 tf = Norm(f + V3{0, slopeF * (1 - blend), 0});
+    V3 tr = Norm(r + V3{0, slopeR, 0});
+    g.n = Norm(Cross(tf, tr));
+    if (g.n.y < 0) g.n = -g.n;
+    return g;
+}
+
+V3 Track::At(double s, double t, V3* fwd) const {
+    int n = (int)pts.size();
+    s = std::fmod(s, length); if (s < 0) s += length;
+    // binary search segment
+    int lo = 0, hi = n - 1;
+    while (lo < hi) { int m = (lo + hi + 1) / 2; if (pts[m].s <= s) lo = m; else hi = m - 1; }
+    const TrackPoint& A = pts[lo]; const TrackPoint& B = pts[(lo + 1) % n];
+    double segL = (lo + 1 < n ? B.s : length) - A.s;
+    double u = segL > 0 ? (s - A.s) / segL : 0;
+    V3 p = A.p + (B.p - A.p) * u;
+    V3 r = Norm(A.right * (1 - u) + B.right * u);
+    if (fwd) *fwd = Norm(A.fwd * (1 - u) + B.fwd * u);
+    double bank = Lerp(A.bank, B.bank, u);
+    return p + r * t + V3{0, -std::tan(bank) * t, 0};
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test track: closed Catmull-Rom loop through control points, flat. Width 12 m, kerbs on corners.
+// ---------------------------------------------------------------------------------------------
+static V3 CatmullRom(const V3& p0, const V3& p1, const V3& p2, const V3& p3, double t) {
+    double t2 = t * t, t3 = t2 * t;
+    return (p1 * 2.0 + (p2 - p0) * t + (p0 * 2.0 - p1 * 5.0 + p2 * 4.0 - p3) * t2 + (p3 - p0 + p1 * 3.0 - p2 * 3.0) * t3) * 0.5;
+}
+
+Track MakeTestTrack() {
+    Track tr;
+    tr.name = "Test Circuit";
+    // Control points (x, z) in metres. Clockwise when viewed from above. Main straight along +Z.
+    const double cp[][2] = {
+        {0, -200}, {0, 300}, {0, 800},                    // main straight (1 km+)
+        {15, 900}, {60, 940}, {110, 920}, {125, 870},     // hairpin (tight right)
+        {120, 780}, {150, 700}, {210, 660},              // short chute, kink left
+        {280, 640}, {330, 590}, {320, 520}, {260, 480},   // esses
+        {250, 400}, {300, 320}, {420, 260},               // fast sweeper right
+        {520, 160}, {540, 40}, {500, -80},                // long fast right-hander
+        {420, -160}, {380, -260}, {400, -360},            // chicane
+        {370, -450}, {280, -480}, {160, -440},            // medium right
+        {80, -380}, {20, -320},                           // final left-right onto straight
+    };
+    const int nc = sizeof(cp) / sizeof(cp[0]);
+    std::vector<V3> c(nc);
+    for (int i = 0; i < nc; i++) c[i] = V3{cp[i][0], 0, cp[i][1]};
+    // sample densely then resample to uniform ~2 m spacing
+    std::vector<V3> dense;
+    for (int i = 0; i < nc; i++)
+        for (int k = 0; k < 200; k++)
+            dense.push_back(CatmullRom(c[(i - 1 + nc) % nc], c[i], c[(i + 1) % nc], c[(i + 2) % nc], k / 200.0));
+    std::vector<V3> uni; uni.push_back(dense[0]);
+    double acc = 0; const double step = 2.0;
+    for (size_t i = 1; i <= dense.size(); i++) {
+        V3 a = dense[i - 1], b = dense[i % dense.size()];
+        double L = Len(b - a);
+        while (acc + L >= step) { double u = (step - acc) / L; a = a + (b - a) * u; L -= step - acc; acc = 0; uni.push_back(a); }
+        acc += L;
+    }
+    if (Len(uni.back() - uni.front()) < 1.0) uni.pop_back();
+    for (auto& p : uni) tr.pts.push_back(TrackPoint{p, 6.0, 0, 0, 0, 0, {}, {}});
+    tr.Finalize();
+    // kerbs where curvature is significant (on the inside, and outside on exits)
+    int n = (int)tr.pts.size();
+    for (int i = 0; i < n; i++) {
+        V3 f0 = tr.pts[(i - 4 + n) % n].fwd, f1 = tr.pts[(i + 4) % n].fwd;
+        double turn = Cross(f0, f1).y; // >0 = turning right (with our convention)
+        double curv = std::fabs(turn) / 16.0;
+        if (curv > 0.0025) {
+            double w = 1.2;
+            if (turn > 0) { tr.pts[i].kerbR = w; tr.pts[i].kerbL = 0.9; } else { tr.pts[i].kerbL = w; tr.pts[i].kerbR = 0.9; }
+        }
+    }
+    tr.groundY = 0;
+    tr.startPos = tr.At(60, 0, nullptr);
+    tr.startYaw = 0; // main straight heads +Z
+    return tr;
+}

@@ -1,0 +1,113 @@
+#pragma once
+// Car definition. Defaults = 2026 BMW M4 GT3 EVO: public figures where known (dimensions, tyre sizes,
+// engine layout, gearbox) and GT3 class-typical estimates for everything else.
+// All overridable from data/cars/<car>/car.ini.
+#include <string>
+
+struct TyreParams {
+    double radius = 0.34;          // m (unloaded)
+    double width = 0.30;           // m
+    double mu0 = 1.72;             // peak friction coefficient at reference load
+    double fz0 = 3500;             // N reference load
+    double loadSens = 0.13;        // mu drop per unit of (Fz/Fz0 - 1)
+    double muXScale = 1.04;        // longitudinal peak vs lateral
+    double peakSlipAngleDeg = 7.0; // lateral peak
+    double peakSlipRatio = 0.09;   // longitudinal peak
+    double shapeC = 1.45;          // Magic-Formula C (sets sliding friction ~= sin(C*pi/2) of peak)
+    double shapeE = -0.5;          // curvature: <0 = more linear build-up, broad plateau after peak
+    double relaxLat = 0.35;        // m, lateral relaxation length
+    double relaxLong = 0.15;       // m, longitudinal relaxation length
+    double vertK = 320000;         // N/m, carcass vertical stiffness
+    double vertC = 1500;           // Ns/m
+    double rollRes = 0.012;        // rolling resistance coefficient
+    double pneuTrail = 0.030;      // m, pneumatic trail at zero slip
+    double inertia = 1.25;         // kg m^2 (wheel + tyre + disc + hub)
+    double optTemp = 85;           // deg C, centre of the grip window
+};
+
+struct AxleParams {
+    double track = 1.70;          // m (contact patch centres)
+    double unsprungMass = 45;     // kg per corner
+    double springRate = 180000;   // N/m wheel rate
+    double bumpSlow = 5200, bumpFast = 2200;       // Ns/m below / above knee
+    double reboundSlow = 8800, reboundFast = 3800; // Ns/m
+    double damperKnee = 0.08;     // m/s
+    double arbRate = 120000;      // N/m (wheel-rate equivalent, applied to travel difference)
+    double bumpStopGap = 0.035;   // m of bump travel before bump stop
+    double bumpStopRate = 900000; // N/m (progressive)
+    double droopTravel = 0.08;    // m of rebound travel available
+    double rollCentre = 0.05;     // m above ground
+    double staticCamberDeg = -3.5;
+    double camberGainDegPerM = -25; // camber change per m of bump travel
+    double toeDeg = 0.0;          // + = toe-in
+    double brakeMaxTorque = 4500; // Nm per wheel at 100% pedal (before bias)
+    TyreParams tyre;
+};
+
+struct CarParams {
+    std::string name = "BMW M4 GT3 EVO (2026)";
+    // ---- chassis ----
+    double mass = 1420;           // kg incl. driver + ~55 L fuel
+    double wheelbase = 2.917;     // m (public)
+    double frontWeight = 0.475;   // static front weight fraction
+    double cogHeight = 0.43;      // m above ground
+    double inertiaPitch = 2100, inertiaYaw = 2300, inertiaRoll = 520; // kg m^2
+    AxleParams front, rear;
+    // ---- aero ----
+    double clA = 3.2;             // downforce coefficient * area (m^2)
+    double aeroBalance = 0.44;    // fraction of downforce on front axle
+    double cdA = 1.12;            // drag coefficient * area (m^2)
+    double airDensity = 1.20;     // kg/m^3 (Bathurst is ~700-860 m ASL, ~1.1; keep 1.2 for test track)
+    double rideHeightSens = 4.0;  // downforce gain per m of lower ride height (relative)
+    // ---- steering ----
+    double steerRatio = 11.0;     // steering wheel deg per road-wheel deg
+    double wheelRotation = 400;   // lock-to-lock steering wheel rotation (deg)
+    double casterDeg = 7.0;
+    double mechTrail = 0.035;     // m (from caster)
+    double scrubRadius = 0.010;   // m
+    double kpiJacking = 0.020;    // m/rad: self-centering from KPI/caster with load
+    double powerAssist = 0.65;    // fraction of rack torque removed by power steering
+    double ackermann = 0.10;      // 0 = parallel, 1 = full Ackermann
+    // ---- engine (P58 3.0 twin-turbo I6, BoP ~550 hp) ----
+    double idleRpm = 1500, limiterRpm = 7400, shiftRpm = 7200;
+    double engineInertia = 0.16;  // kg m^2 (crank + flywheel + clutch)
+    double turboLag = 0.12;       // s
+    double turboShare = 0.30;     // fraction of torque that depends on boost
+    double engineBrakeNm = 70;    // Nm at limiter, closed throttle
+    double powerScale = 1.0;      // BoP knob
+    // torque curve: rpm -> Nm (full throttle)
+    static constexpr int kCurveN = 9;
+    double curveRpm[kCurveN] = {1000, 2000, 3000, 4000, 5000, 6000, 6500, 7000, 7500};
+    double curveNm[kCurveN]  = { 300,  470,  600,  660,  665,  640,  610,  560,  500};
+    // ---- drivetrain (Xtrac 6-speed sequential) ----
+    double finalDrive = 3.00;
+    static constexpr int kGears = 6;
+    double gear[kGears] = {3.03, 2.28, 1.82, 1.52, 1.30, 1.12};
+    double reverseGear = 3.0;
+    double drivelineEff = 0.92;
+    double clutchMaxTorque = 1100; // Nm
+    double shiftTime = 0.050;      // s ignition cut / gear change
+    double lsdPreload = 60;        // Nm
+    double lsdPowerRamp = 0.35;    // locking torque per Nm input (power side)
+    double lsdCoastRamp = 0.50;    // (coast side)
+    // ---- brakes / assists ----
+    double brakeBias = 0.57;       // front fraction
+    int absLevel = 4;              // 0 = off, 1..12 (higher = more intervention)
+    int tcLevel = 4;               // 0 = off, 1..12
+    // ---- driver eye point relative to CoG (body frame) ----
+    double eyeX = -0.37, eyeY = 0.58, eyeZ = -0.30;
+
+    CarParams() {
+        // rear axle differs from the front defaults
+        rear.track = 1.66; rear.unsprungMass = 50; rear.springRate = 170000;
+        rear.bumpSlow = 5600; rear.bumpFast = 2400; rear.reboundSlow = 9400; rear.reboundFast = 4000;
+        rear.arbRate = 60000; rear.rollCentre = 0.10; rear.staticCamberDeg = -2.8; rear.camberGainDegPerM = -20;
+        rear.toeDeg = 0.20; rear.brakeMaxTorque = 4500;
+        rear.tyre.radius = 0.355; rear.tyre.width = 0.31; rear.tyre.inertia = 1.4;
+        front.toeDeg = -0.05;
+    }
+    void Load(const std::string& iniPath);  // missing keys keep defaults
+    void Save(const std::string& iniPath) const;
+    double FrontAxleZ() const { return wheelbase * (1 - frontWeight); } // CoG -> front axle
+    double RearAxleZ() const { return -wheelbase * frontWeight; }
+};

@@ -1,0 +1,34 @@
+@echo off
+setlocal
+rem ---- Build APEXSIM with MSVC (Visual Studio 2022 Build Tools) ----
+rem   build.bat          -> build\APEXSIM.exe + build\physics_test.exe
+rem   build.bat debug    -> unoptimised with debug info
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+if not exist build mkdir build
+if not exist build\obj mkdir build\obj
+"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath > build\vsdir.txt
+set /p VSDIR=<build\vsdir.txt
+if not defined VSDIR ( echo Visual Studio C++ Build Tools not found. & exit /b 1 )
+call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul 2>nul || exit /b 1
+
+set "OPT=/O2 /Oi /fp:fast /GL"
+set "LOPT=/LTCG"
+if /i "%1"=="debug" ( set "OPT=/Od /Zi" & set "LOPT=/DEBUG" )
+set "CF=/nologo /std:c++20 %OPT% /EHsc /W3 /MT /MP /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /Ithird_party\imgui"
+
+set CORE=src\core\ini.cpp src\physics\car_params.cpp src\physics\tyre.cpp src\physics\car.cpp src\track\track.cpp
+
+rem ---- physics test (headless) ----
+cl %CF% tools\physics_test.cpp %CORE% /Fo:build\obj\ /Fe:build\physics_test.exe /link %LOPT% || goto :fail
+
+rem ---- game ----
+set IMGUI=third_party\imgui\imgui.cpp third_party\imgui\imgui_draw.cpp third_party\imgui\imgui_tables.cpp third_party\imgui\imgui_widgets.cpp third_party\imgui\imgui_impl_win32.cpp third_party\imgui\imgui_impl_dx11.cpp
+set APP=src\app\main.cpp src\app\settings.cpp src\app\ui.cpp src\platform\input.cpp src\ffb\ffb.cpp src\sim\sim.cpp src\render\renderer.cpp src\render\mesh.cpp src\render\scene.cpp
+if exist src\app\main.cpp (
+  cl %CF% %APP% %CORE% %IMGUI% /Fo:build\obj\ /Fe:build\APEXSIM.exe /link %LOPT% /SUBSYSTEM:WINDOWS user32.lib gdi32.lib d3d11.lib dxgi.lib d3dcompiler.lib dinput8.lib dxguid.lib xinput.lib winmm.lib ole32.lib || goto :fail
+)
+echo BUILD OK
+exit /b 0
+:fail
+echo BUILD FAILED
+exit /b 1

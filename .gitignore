@@ -1,0 +1,8 @@
+build/
+*.obj
+*.pdb
+*.ilk
+*.exe
+render_error.txt
+shots/
+.vs/
