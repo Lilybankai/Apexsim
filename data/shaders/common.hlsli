@@ -1,24 +1,82 @@
-cbuffer Frame : register(b0) {
-    float4 sunDir;      // xyz toward sun
-    float4 sunColor;
-    float4 skyZenith;
-    float4 skyHorizon;
-    float4 groundCol;
-    float4 misc;        // x fog density, y -, z exposure, w time
-};
-cbuffer ViewCB : register(b1) {
+#ifndef COMMON_HLSLI
+#define COMMON_HLSLI
+// Shared constants (must match src/render/renderer.cpp CbFrame / ViewGpu / CbObj / CbPost).
+#ifndef MULTIVIEW
+#define MULTIVIEW 0
+#endif
+#define MAX_VIEWS 8
+
+struct ViewData {
     row_major float4x4 viewProj;
     row_major float4x4 invViewProj;
-    float4 eye;
+    float4 eye;     // xyz eye (world)
+    float4 right;   // camera right (world)
+    float4 up;
+    float4 info;    // x 1 = shadow view, y 1 = mirror view, z mirror index, w 1 = alpha-to-coverage active
 };
+
+cbuffer Frame : register(b0) {
+    float4 sunDir;        // xyz toward the sun, w top-of-atmosphere illuminance
+    float4 sunColor;      // rgb sun illuminance at the ground
+    float4 fog;           // x haze extinction (1/m), y -, z haze scale height (m), w time (s)
+    float4 misc;          // x exposure, y resolution scale, z cloud cover, w cloud shadows on
+    row_major float4x4 shadowVP[4];
+    float4 cascadeInfo[4]; // x texel size (m), y depth range (m)
+    float4 shadowParams;  // x cascade count, y PCF taps, z PCSS on, w resolution
+    row_major float4x4 cockpitVP;
+    float4 cockpitInfo;   // x on, y texel size (m), z depth range (m), w resolution
+    row_major float4x4 mirrorVP[3];
+    float4 mirrorInfo;
+    float4 groundAlbedo;  // rgb average ground albedo, w camera altitude ASL (m)
+    float4 wind;          // xy direction, z strength
+    float4 grade;         // x saturation, y contrast, z vignette, w bloom strength
+    float4 wbal;          // rgb white balance
+    float4 eyeMain;       // xyz main eye, w grass draw distance
+};
+cbuffer ViewCB : register(b1) { ViewData views[MAX_VIEWS]; };
 cbuffer Obj : register(b2) {
     row_major float4x4 world;
     float4 color;
-    float4 params;      // x rough, y metal, z emissive, w material id
-    float4 params2;     // x cabin (inside the car: occluded light)
+    float4 params;        // x rough, y metal, z emissive, w material id
+    float4 params2;       // x car (cabin) part, y mode (0 mesh, 1 instanced, 2 billboard), z interior, w alpha-tested
+    uint4 drawInfo;       // x view list (4 bits each), y view count, z first instance, w draw flags
+    float4 matP;          // material specific
 };
+cbuffer Post : register(b3) { float4 postA; float4 postB; };
+
+SamplerState sWrap : register(s0);
+SamplerState sClamp : register(s1);
+SamplerComparisonState sCmp : register(s2);
+SamplerState sPoint : register(s3);
+SamplerState sSky : register(s4);   // wrap U, clamp V (lat-long)
+Texture2D noiseTex : register(t8);   // tileable fbm: r low, g mid, b high, a ridged
 
 static const float PI = 3.14159265;
+
+#define MAT_PLAIN 0
+#define MAT_ASPHALT 1
+#define MAT_KERB 2
+#define MAT_GRASS 3
+#define MAT_EMISSIVE 4
+#define MAT_PAINT 5
+#define MAT_GLASS 6
+#define MAT_CONCRETE 7
+#define MAT_DIRT 8
+#define MAT_GRAVEL 9
+#define MAT_FOLIAGE 10
+#define MAT_BARK 11
+#define MAT_FENCE 12
+#define MAT_CARBON 13
+#define MAT_FABRIC 14
+#define MAT_METAL 15
+#define MAT_RUBBER 16
+#define MAT_SCREEN 17
+#define MAT_MIRROR 18
+#define MAT_SIGN 19
+#define MAT_TERRAIN 20
+#define MAT_GRASSBLADE 21
+#define MAT_IMPOSTOR 22
+#define MAT_PLASTIC 23
 
 float Hash(float2 p) {
     p = frac(p * float2(123.34, 456.21));
@@ -31,29 +89,39 @@ float VNoise(float2 p) {
     float a = Hash(i), b = Hash(i + float2(1, 0)), c = Hash(i + float2(0, 1)), d = Hash(i + float2(1, 1));
     return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
 }
-float Fbm(float2 p) {
-    float s = 0, a = 0.5;
-    [unroll] for (int i = 0; i < 5; i++) { s += a * VNoise(p); p = p * 2.03 + 17.1; a *= 0.5; }
-    return s;
+float IGN(float2 p) { return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715)))); }
+
+// lat-long sky LUT: u = azimuth, v = 0 zenith .. 0.5 horizon .. 1 nadir (sqrt mapping: detail near the horizon)
+float2 SkyUV(float3 d) {
+    float az = atan2(d.x, d.z);
+    float el = asin(clamp(d.y, -1, 1));
+    float v = 0.5 - 0.5 * sign(el) * sqrt(abs(el) / (PI * 0.5));
+    return float2(az / (2 * PI) + 0.5, v);
+}
+float3 SkyDir(float2 uv) {
+    float az = (uv.x - 0.5) * 2 * PI;
+    float s = (0.5 - uv.y) * 2;
+    float el = sign(s) * s * s * PI * 0.5;
+    return float3(cos(el) * sin(az), sin(el), cos(el) * cos(az));
 }
 
-float3 SkyColor(float3 dir, bool withSun) {
-    float t = saturate(dir.y);
-    float3 col = lerp(skyHorizon.rgb, skyZenith.rgb, pow(t, 0.45));
-    // horizon haze band
-    col = lerp(col, skyHorizon.rgb * 1.05, exp(-t * 18.0) * 0.6);
-    if (dir.y < 0) col = lerp(skyHorizon.rgb * 0.9, groundCol.rgb * 1.4, saturate(-dir.y * 6));
-    float cosA = dot(dir, sunDir.xyz);
-    col += sunColor.rgb * (0.05 * pow(saturate(cosA), 10) + 0.18 * pow(saturate(cosA), 200));
-    if (withSun) col += sunColor.rgb * 30 * smoothstep(0.99990, 0.99995, cosA);
-    // clouds on a virtual plane
-    if (withSun && dir.y > 0.015) { // clouds only in the sky pass (cheap reflections / fog)
-        float2 uv = dir.xz / dir.y * 0.9 + float2(misc.w * 0.0015, misc.w * 0.0007);
-        float c = Fbm(uv * 1.3);
-        float cover = smoothstep(0.52, 0.78, c);
-        float fade = smoothstep(0.015, 0.12, dir.y);
-        float3 cloudLit = lerp(float3(0.75, 0.78, 0.84), float3(1.08, 1.04, 0.98), saturate(c * 1.4 - 0.4)) * (1.0 + 0.6 * pow(saturate(cosA), 6));
-        col = lerp(col, cloudLit * 1.25, cover * fade * 0.9);
-    }
-    return col * 1.15;
+// cloud layer (2D, world xz at the cloud height): density 0..1
+static const float kCloudH = 2300.0;
+float CloudDensity(float2 p) {
+    float2 w = wind.xy * fog.w * 7.0;
+    float2 uv = (p + w) / 30000.0;
+    float n = noiseTex.SampleLevel(sWrap, uv, 0).r * 0.78 + noiseTex.SampleLevel(sWrap, uv * 0.61 + 0.37, 0).g * 0.22;
+    float cover = misc.z;
+    float base = saturate((n - (1.0 - cover) * 0.85 - 0.08) * 2.0);
+    // erode the edges with one finer octave (cumulus-like lumps with clear sky between, no speckle)
+    float det = noiseTex.SampleLevel(sWrap, uv * 2.3 + 0.13, 0).g;
+    float d = saturate(base * 1.25 - (1 - base) * det * 0.5);
+    return d * d * (3 - 2 * d);
 }
+float CloudShadow(float3 wp) {
+    if (misc.w < 0.5) return 1;
+    float h = kCloudH - wp.y;
+    float2 p = wp.xz + sunDir.xz / max(sunDir.y, 0.12) * h;
+    return 1 - 0.8 * CloudDensity(p);
+}
+#endif

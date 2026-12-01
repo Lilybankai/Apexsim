@@ -9,3 +9,8 @@ shots/
 tools/trackgen/cache/
 nul
 data/sounds/
+tools/textures/cache/
+tools/textures/bin/
+build_audio/
+build_cockpit/
+build_veg/

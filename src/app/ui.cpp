@@ -114,6 +114,10 @@ void UiDrawPanels(UiContext& c, const SimStatus& st) {
     ImGui::SetNextWindowSize(ImVec2(900, c.height * 0.8f), ImGuiCond_FirstUseEver);
     ImGui::Begin("APEXSIM", &c.showPanels);
     ImGui::Text("Render %.0f fps (%.2f ms)   Physics %.0f Hz (%.3f ms/step)", c.fps, c.frameMs, st.loopHz, st.physMs);
+    ImGui::Text("CPU render submit %.2f ms", c.cpuMs);
+    ImGui::Text("GPU %.2f ms: sky %.2f  shadows %.2f  mirrors %.2f  main %.2f  post %.2f   draws %d   res %.0f%%   %s",
+                c.gpu.total, c.gpu.sky, c.gpu.shadows, c.gpu.mirrors, c.gpu.main, c.gpu.post, c.drawCalls, c.resScale * 100,
+                c.multiView ? "single-pass views" : "multi-pass views");
     if (!c.renderError.empty()) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s", c.renderError.c_str());
     if (ImGui::Button("Reset car (F5)")) c.sim->ResetCar();
     ImGui::SameLine();
@@ -206,7 +210,23 @@ void UiDrawPanels(UiContext& c, const SimStatus& st) {
             ch |= SliderD("Camera vibration (road, kerbs, engine)", d.camShake, 0, 2, "%.2f");
             ch |= SliderD("Exposure", d.exposure, 0.3, 2.5, "%.2f");
             ch |= ImGui::Checkbox("V-sync", &d.vsync);
-            ImGui::TextDisabled("MSAA %dx (restart to change). F11 toggles fullscreen.", d.msaa);
+            ImGui::TextDisabled("F11 toggles fullscreen.");
+            ImGui::Separator();
+            ImGui::TextDisabled("Graphics");
+            const char* presets[] = {"Low (GTX 1660 class)", "Medium", "High", "Ultra"};
+            if (ImGui::Combo("Quality", &d.quality, presets, 4)) { ch = true; c.qualityChanged = true; }
+            {
+                Quality q = Quality::Preset(d.quality);
+                ImGui::TextDisabled("MSAA %dx, shadows %d x %d cascades to %.0f m, mirrors %dx%d, vegetation %.0f%% to %.0f m, grass %.0f m",
+                                    q.msaa, q.shadowRes, q.cascades, q.shadowDist, q.mirrorW, q.mirrorH, q.vegDensity * 100, q.vegDist, q.grassDist);
+            }
+            if (ImGui::Checkbox("Dynamic resolution", &d.dynRes)) { ch = true; c.qualityChanged = true; }
+            if (d.dynRes) { if (SliderD("Target fps", d.dynTargetFps, 60, 240, "%.0f")) { ch = true; c.qualityChanged = true; } }
+            else if (SliderD("Resolution scale", d.resScale, 0.5, 1.0, "%.2f")) { ch = true; c.qualityChanged = true; }
+            const char* tods[] = {"Morning", "Midday", "Golden hour"};
+            ch |= ImGui::Combo("Time of day", &d.timeOfDay, tods, 3);
+            ch |= SliderD("Cloud cover", d.cloudCover, 0, 1, "%.2f");
+            ch |= SliderD("Haze", d.haze, 0.3, 3, "%.2f");
             ImGui::EndTabItem();
         }
         // ---------------- Audio ----------------

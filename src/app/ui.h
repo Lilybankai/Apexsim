@@ -1,5 +1,6 @@
 #pragma once
 #include "../sim/sim.h"
+#include "../render/renderer.h"
 
 struct UiContext {
     Sim* sim = nullptr;
@@ -13,6 +14,8 @@ struct UiContext {
     bool showPanels = false;
     bool settingsChanged = false;       // UI edited settings this frame
     bool reloadShaders = false;
+    bool qualityChanged = false;        // graphics preset / resolution settings edited (renderer targets rebuilt)
+    GpuTimes gpu; double cpuMs = 0; int drawCalls = 0; float resScale = 1; bool multiView = false;
     std::string renderError;
 };
 

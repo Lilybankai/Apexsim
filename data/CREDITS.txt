@@ -1,0 +1,42 @@
+APEXSIM - third-party asset credits
+===================================
+
+Textures
+--------
+All texture sources below are released under CC0 1.0 Universal (public domain dedication).
+Attribution is not required but is given here with thanks. Shipped files are derived works
+(resized, channel-packed, BC-compressed) built by tools/textures/build_textures.mjs.
+See data/textures/textures.txt for per-file details.
+
+- asphalt_*   : "Asphalt Track" (asphalt_track) by Dimitrios Savva - Poly Haven - CC0
+                https://polyhaven.com/a/asphalt_track
+                (albedo brightness/saturation recalibrated in the build)
+- concrete_*  : "Concrete Wall 009" (concrete_wall_009) by Charlotte Baglioni - Poly Haven - CC0
+                https://polyhaven.com/a/concrete_wall_009
+- grass_*     : "Grass Ground" (grass_ground) by Charlotte Baglioni - Poly Haven - CC0
+                https://polyhaven.com/a/grass_ground
+- dirt_*      : "Red Dirt Mud 01" (red_dirt_mud_01) by Rob Tuytel - Poly Haven - CC0
+                https://polyhaven.com/a/red_dirt_mud_01
+- gravel_*    : "Clean Pebbles" (clean_pebbles) by Dario Barresi (processing) and
+                Charlotte Baglioni (photography) - Poly Haven - CC0
+                https://polyhaven.com/a/clean_pebbles
+- rock_*      : "Rock Face 03" (rock_face_03) by Dario Barresi (photography) and
+                Rico Cilliers (processing) - Poly Haven - CC0
+                https://polyhaven.com/a/rock_face_03
+- bark_*      : "Bark 009" (Bark009) - ambientCG (Lennart Demes) - CC0
+                https://ambientcg.com/view?id=Bark009
+- leaves_*    : "Leaf Set 013" (LeafSet013) - ambientCG (Lennart Demes) - CC0
+                https://ambientcg.com/view?id=LeafSet013
+- fabric_*    : "Fabric 030" (Fabric030) - ambientCG (Lennart Demes) - CC0
+                https://ambientcg.com/view?id=Fabric030
+                (albedo darkened in the build)
+
+Licence texts: https://creativecommons.org/publicdomain/zero/1.0/
+               https://polyhaven.com/license   https://docs.ambientcg.com/license/
+
+Build tools (not shipped)
+-------------------------
+- texconv (DirectXTex) - Microsoft Corp. - MIT licence
+  https://github.com/microsoft/DirectXTex
+- FFmpeg - used only to decode source JPG/PNG images during the texture build (LGPL/GPL, not shipped)
+  https://ffmpeg.org/

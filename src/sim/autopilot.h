@@ -11,6 +11,7 @@ public:
     CarInput Drive(const Car& c, const CarInput& base); // call every physics tick (keeps shift timing)
     // Write the racing line / speed profile (s, offset, |k|, v) for offline inspection.
     bool DumpProfile(const char* path) const;
+    const std::vector<double>& LineOffsets() const { return lineOff_; }   // racing line lateral offset per track point (m)
 
     double predictedLap = 0;      // speed-profile lap estimate at the autopilot's grip margin (s)
     double predictedFullLap = 0;  // the same line at the full grip physics_test measures (s)

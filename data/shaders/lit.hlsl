@@ -1,99 +1,107 @@
-#include "common.hlsli"
+// Main forward shader: every lit object in the main views and the mirrors.
+#include "vertex.hlsli"
+#include "materials_car.hlsli"
+#include "materials_veg.hlsli"
 
-struct VSIn { float3 p : POSITION; float3 n : NORMAL; float3 uva : TEXCOORD0; float4 col : COLOR; };
-struct PSIn { float4 pos : SV_Position; float3 wp : WPOS; float3 n : NRM; float3 uva : UVA; float4 col : VCOL; };
+struct VSOut {
+    float4 pos : SV_Position;
+    float3 wp : WPOS;
+    float3 n : NRM;
+    float3 uva : UVA;
+    float4 col : VCOL;
+    nointerpolation float4 inst : INSTD;
+    nointerpolation uint view : VIEWIDX;
+#if MULTIVIEW
+    uint vpi : SV_ViewportArrayIndex;
+#endif
+};
 
-PSIn VSMain(VSIn i) {
-    PSIn o;
-    float4 wp = mul(float4(i.p, 1), world);
-    o.wp = wp.xyz;
-    o.pos = mul(wp, viewProj);
-    o.n = mul(float4(i.n, 0), world).xyz;
+VSOut VSMain(VSIn i, uint iid : SV_InstanceID) {
+    VSOut o;
+    uint inst;
+    uint vi = ViewIndex(iid, inst);
+    float3 wp, n; float4 instD;
+    TransformVertex(i, inst, vi, wp, n, instD);
+    o.wp = wp; o.n = n;
+    o.pos = mul(float4(wp, 1), views[vi].viewProj);
     o.uva = i.uva;
     o.col = i.col;
+    o.inst = instD;
+    o.view = vi;
+#if MULTIVIEW
+    o.vpi = vi;
+#endif
     return o;
 }
 
-float D_GGX(float NoH, float a) { float a2 = a * a; float d = NoH * NoH * (a2 - 1) + 1; return a2 / (PI * d * d); }
-float V_SmithJoint(float NoV, float NoL, float a) {
-    float a2 = a * a;
-    float gv = NoL * sqrt(NoV * NoV * (1 - a2) + a2), gl = NoV * sqrt(NoL * NoL * (1 - a2) + a2);
-    return 0.5 / max(gv + gl, 1e-5);
-}
-
-float AALine(float x, float w) { // 1 inside |x| < w, antialiased
-    float fw = max(fwidth(x), 1e-4);
-    return 1 - smoothstep(w - fw, w + fw, abs(x));
-}
-
-float4 PSMain(PSIn i) : SV_Target {
-    float3 V = normalize(eye.xyz - i.wp);
-    float3 N = normalize(i.n);
-    if (dot(N, V) < 0) N = -N;
-    float3 albedo = color.rgb * pow(i.col.rgb, 2.2);
-    float rough = params.x, metal = params.y;
+float4 PSMain(VSOut i) : SV_Target {
+    ViewData vd = views[i.view];
+    float3 V = vd.eye.xyz - i.wp;
+    float dist = length(V);
+    V /= max(dist, 1e-4);
+    float3 Ng = normalize(i.n);
+    if (dot(Ng, V) < 0) Ng = -Ng;            // procedural geometry is two-sided
+    Surface s = DefaultSurface(Ng);
+    s.albedo = color.rgb * pow(abs(i.col.rgb), 2.2);
+    s.rough = params.x; s.metal = params.y;
+    s.ao = i.col.a;
     int mat = (int)(params.w + 0.5);
-    float u = i.uva.x, v = i.uva.y, hw = i.uva.z;
-    float specScale = 1;
+    bool interior = params2.z > 0.5;
+    bool blendPass = (drawInfo.w & 16) != 0;
 
-    if (mat == 1) { // asphalt
-        float n1 = VNoise(i.wp.xz * 9.0), n2 = VNoise(i.wp.xz * 0.12), n3 = VNoise(i.wp.xz * 1.7);
-        float g = 0.075 + 0.018 * n1 + 0.025 * n2 + 0.01 * n3;
-        // rubbered racing groove: darker band that wanders with the road (cheap approximation)
-        float groove = exp(-pow((u - 1.2 * sin(v * 0.004)) / (hw * 0.35), 2));
-        g *= 1 - 0.25 * groove;
-        albedo = float3(g, g, g * 1.04);
-        // white edge lines
-        float edge = AALine(abs(u) - (hw - 0.30), 0.12);
-        albedo = lerp(albedo, float3(0.70, 0.70, 0.68), edge);
-        // start / finish line
-        float sl = AALine(v - 0.5, 0.4) * step(abs(u), hw - 0.2);
-        float chk = step(0.5, frac(floor(u / 0.4) * 0.5 + floor(v / 0.4) * 0.5));
-        albedo = lerp(albedo, lerp(float3(0.05, 0.05, 0.05), float3(0.75, 0.75, 0.75), chk), sl);
-        rough = lerp(0.88, 0.55, edge);
-        // micro sparkle normal
-        float2 d = float2(VNoise(i.wp.xz * 31.0) - 0.5, VNoise(i.wp.zx * 29.0) - 0.5);
-        N = normalize(N + float3(d.x, 0, d.y) * 0.12);
-    } else if (mat == 2) { // kerb: red / white blocks
-        float s = frac(v / 3.0);
-        float fw = fwidth(v / 3.0);
-        float w = smoothstep(0.5 - fw, 0.5 + fw, s) - smoothstep(1 - fw, 1, s);
-        albedo = lerp(float3(0.55, 0.035, 0.03), float3(0.78, 0.78, 0.76), w);
-        rough = 0.55;
-    } else if (mat == 3) { // grass
-        float n1 = VNoise(i.wp.xz * 0.7), n2 = VNoise(i.wp.xz * 0.06), n3 = VNoise(i.wp.xz * 7.0);
-        float3 g = float3(0.060, 0.105, 0.030) * (0.7 + 0.4 * n1 + 0.3 * n2) * (0.85 + 0.3 * n3);
-        float stripe = sin(i.wp.x * 0.35 + i.wp.z * 0.05) > 0 ? 1.0 : 0.86;
-        albedo = g * stripe * color.rgb;
-        rough = 0.95; specScale = 0.3;
-    } else if (mat == 4) { // emissive
-        return float4(albedo * params.z, 1);
+    [branch] switch (mat) {
+        case MAT_ASPHALT: s.ao = 1; MatAsphalt(s, i.wp, i.uva, i.col); break;
+        case MAT_KERB: MatKerb(s, i.wp, i.uva, i.col); break;
+        case MAT_GRASS: MatGround(s, i.wp, i.uva, i.col, false); break;
+        case MAT_TERRAIN: MatGround(s, i.wp, i.uva, i.col, true); break;
+        case MAT_DIRT: MatDirt(s, i.wp, i.col); break;
+        case MAT_GRAVEL: MatGravel(s, i.wp, i.col); break;
+        case MAT_CONCRETE: MatConcrete(s, i.wp, i.uva, i.col); break;
+        case MAT_EMISSIVE: return float4(s.albedo * params.z, 1);
+        case MAT_PAINT: MatPaint(s, i.wp, i.uva); break;
+        case MAT_CARBON: MatCarbon(s, i.wp, i.uva); break;
+        case MAT_FABRIC: MatFabric(s, i.wp, i.uva); break;
+        case MAT_METAL: MatMetal(s, i.wp, i.uva); break;
+        case MAT_RUBBER: MatRubber(s, i.wp, i.uva); break;
+        case MAT_PLASTIC: MatPlastic(s, i.wp, i.uva); break;
+        case MAT_SCREEN: MatScreen(s, i.wp, i.uva); break;
+        case MAT_MIRROR: MatMirror(s, i.wp, i.uva); break;
+        case MAT_SIGN: MatSign(s, i.uva); break;
+        case MAT_FOLIAGE: MatFoliage(s, i.wp, i.uva, i.col, i.inst); break;
+        case MAT_BARK: MatBark(s, i.wp, i.uva, i.col, i.inst); break;
+        case MAT_IMPOSTOR: MatImpostor(s, i.wp, i.uva, i.col, i.inst); break;
+        case MAT_GRASSBLADE: MatGrassBlade(s, i.wp, i.uva, i.col, i.inst); break;
+        case MAT_FENCE: s.alpha = ChainLink(i.uva.xy); s.metal = 0.3; s.rough = 0.55; break;
+        default: break;
     }
-
-    float3 L = sunDir.xyz;
-    float NoL = saturate(dot(N, L)), NoV = saturate(dot(N, V)) + 1e-4;
-    float3 H = normalize(L + V);
-    float NoH = saturate(dot(N, H)), VoH = saturate(dot(V, H));
-    float a = max(rough * rough, 0.002);
-    float3 F0 = lerp(0.04.xxx, albedo, metal);
-    float3 F = F0 + (1 - F0) * pow(1 - VoH, 5);
-    float3 spec = D_GGX(NoH, a) * V_SmithJoint(NoV, NoL, a) * F * specScale;
-    float3 diff = (1 - metal) * albedo / PI;
-    float cabin = params2.x;
-    float sunVis = cabin > 0.5 ? 0.18 : 1.0;
-    float3 col = (diff + spec) * sunColor.rgb * NoL * sunVis * PI;
-    // ambient: sky hemisphere + simple specular reflection of the sky
-    float3 hemi = lerp(groundCol.rgb * 1.2, lerp(skyHorizon.rgb, skyZenith.rgb, 0.4) * 1.1, N.y * 0.5 + 0.5);
-    float ao = cabin > 0.5 ? 0.45 : 1.0;
-    col += (1 - metal) * albedo * hemi * 0.9 * ao;
-    float3 R = reflect(-V, N);
-    float3 envF = F0 + (max(1 - rough, F0) - F0) * pow(1 - NoV, 5);
-    col += SkyColor(R, false) * envF * (1 - rough * 0.7) * ao * 0.8;
-
-    // aerial perspective
-    float dist = length(i.wp - eye.xyz);
-    float fog = 1 - exp(-dist * misc.x);
-    float3 fogCol = SkyColor(normalize(float3(-V.x, 0.02, -V.z)), false);
-    col = lerp(col, fogCol, fog);
-    return float4(col, 1);
+    if (mat == MAT_GLASS) {
+        float4 g = GlassColor(s, i.wp, V, i.uva, i.pos.xy);
+        float3 gc = ApplyFog(g.rgb, i.wp, vd.eye.xyz);
+        return float4(gc, g.a);   // premultiplied: reflection/haze added on top
+    }
+    if (fog.y > 1.5) {   // debug: 2 = sun shadow, 3 = cascade index, 4 = cockpit shadow, 5 = albedo, 6 = normal
+        int dm = (int)(fog.y + 0.5);
+        float rnd = IGN(i.pos.xy);
+        if (dm == 2) return float4(SunShadow(i.wp, s.Ng, rnd).xxx, 1);
+        if (dm == 4) return float4(CockpitShadow(i.wp, s.Ng, rnd).xxx, 1);
+        if (dm == 5) return float4(s.albedo, 1);
+        if (dm == 6) return float4(s.N * 0.5 + 0.5, 1);
+        if (dm == 3) {
+            for (int c = 0; c < (int)shadowParams.x; c++) {
+                float4 sp = mul(float4(i.wp, 1), shadowVP[c]);
+                float2 uv = sp.xy * float2(0.5, -0.5) + 0.5;
+                if (all(uv > 0) && all(uv < 1)) return float4(c == 0, c == 1, c >= 2, 1) * (0.5 + 0.5 * csmTex.SampleLevel(sPoint, float3(uv, c), 0));
+            }
+            return float4(0.2, 0.2, 0.2, 1);
+        }
+    }
+    float3 col = Shade(s, i.wp, V, i.pos.xy, interior);
+    col = ApplyFog(col, i.wp, vd.eye.xyz);
+    float a = s.alpha;
+    if (params2.w > 0.5) {
+        if (vd.info.w > 0.5) a = saturate((a - 0.4) / max(fwidth(a), 1e-4) + 0.5);   // sharpened alpha-to-coverage
+        else clip(a - 0.45);
+    }
+    if (blendPass) return float4(col * a, a);
+    return float4(col, a);
 }

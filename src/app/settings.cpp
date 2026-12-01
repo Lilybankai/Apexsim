@@ -21,6 +21,9 @@ static void BindAll(Ini& ini, AppSettings& a, bool load) {
     ini.Bind(s, "seatX", d.seatX, load); ini.Bind(s, "seatY", d.seatY, load); ini.Bind(s, "seatZ", d.seatZ, load);
     ini.Bind(s, "headMotion", d.headMotion, load); ini.Bind(s, "exposure", d.exposure, load);
     ini.Bind(s, "camShake", d.camShake, load);
+    ini.Bind(s, "quality", d.quality, load); ini.Bind(s, "dynRes", d.dynRes, load); ini.Bind(s, "dynTargetFps", d.dynTargetFps, load);
+    ini.Bind(s, "resScale", d.resScale, load); ini.Bind(s, "timeOfDay", d.timeOfDay, load);
+    ini.Bind(s, "cloudCover", d.cloudCover, load); ini.Bind(s, "haze", d.haze, load);
 
     auto& au = a.audio; s = "audio";
     ini.Bind(s, "master", au.master, load); ini.Bind(s, "engine", au.engine, load);

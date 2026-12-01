@@ -1,0 +1,276 @@
+#ifndef MATERIALS_HLSLI
+#define MATERIALS_HLSLI
+// World materials: scanned CC0 PBR sets (data/textures, see textures.txt) + procedural detail.
+#include "lighting.hlsli"
+
+Texture2D asphaltA : register(t10); Texture2D asphaltN : register(t11); Texture2D asphaltR : register(t12);
+Texture2D concreteA : register(t13); Texture2D concreteN : register(t14); Texture2D concreteR : register(t15);
+Texture2D grassA : register(t16); Texture2D grassN : register(t17); Texture2D grassR : register(t18);
+Texture2D dirtA : register(t19); Texture2D dirtN : register(t20); Texture2D dirtR : register(t21);
+Texture2D gravelA : register(t22); Texture2D gravelN : register(t23); Texture2D gravelR : register(t24);
+Texture2D rockA : register(t25); Texture2D rockN : register(t26); Texture2D rockR : register(t27);
+Texture2D barkA : register(t28); Texture2D barkN : register(t29); Texture2D barkR : register(t30);
+Texture2D leavesA : register(t31); Texture2D leavesN : register(t32); Texture2D leavesR : register(t33);
+Texture2D fabricA : register(t34); Texture2D fabricN : register(t35); Texture2D fabricR : register(t36);
+
+struct TexS { float3 albedo; float2 nxy; float rough; float ao; float height; };
+
+TexS SampleSet(Texture2D A, Texture2D Nm, Texture2D R, float2 uv) {
+    TexS t;
+    t.albedo = A.Sample(sWrap, uv).rgb;
+    t.nxy = Nm.Sample(sWrap, uv).rg * 2 - 1;
+    float3 r = R.Sample(sWrap, uv).rgb;
+    t.rough = r.r; t.ao = r.g; t.height = r.b;
+    return t;
+}
+TexS LerpS(TexS a, TexS b, float w) {
+    TexS t;
+    t.albedo = lerp(a.albedo, b.albedo, w); t.nxy = lerp(a.nxy, b.nxy, w);
+    t.rough = lerp(a.rough, b.rough, w); t.ao = lerp(a.ao, b.ao, w); t.height = lerp(a.height, b.height, w);
+    return t;
+}
+// Anti-tiling: blend the set with a rotated, rescaled copy of itself, weighted by large-scale noise,
+// using the height map to make the transition look like material rather than a cross-fade.
+TexS SampleSetAT(Texture2D A, Texture2D Nm, Texture2D R, float2 uv, float2 wxz) {
+    TexS a = SampleSet(A, Nm, R, uv);
+    float2 uv2 = float2(uv.x * 0.766 - uv.y * 0.643, uv.x * 0.643 + uv.y * 0.766) * 0.71 + 0.37;
+    TexS b = SampleSet(A, Nm, R, uv2);
+    float2 c = float2(0.766, 0.643); // rotate the second set's normals back
+    b.nxy = float2(b.nxy.x * c.x + b.nxy.y * c.y, -b.nxy.x * c.y + b.nxy.y * c.x);
+    float m = noiseTex.Sample(sWrap, wxz / 61.0).g;
+    float w = saturate((m - 0.5 + (b.height - a.height) * 0.6) * 5 + 0.5);
+    return LerpS(a, b, w);
+}
+
+// Normal mapping without precomputed tangents (cotangent frame from screen derivatives). nxy: OpenGL convention.
+float3 PerturbNormal(float3 N, float3 wp, float2 uv, float2 nxy, float strength) {
+    float3 dp1 = ddx(wp), dp2 = ddy(wp);
+    float2 duv1 = ddx(uv), duv2 = ddy(uv);
+    float3 dp2perp = cross(dp2, N), dp1perp = cross(N, dp1);
+    float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+    float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+    float invmax = rsqrt(max(max(dot(T, T), dot(B, B)), 1e-20));
+    nxy *= strength;
+    float nz = sqrt(saturate(1 - dot(nxy, nxy)));
+    return normalize(T * (invmax * nxy.x) - B * (invmax * nxy.y) + N * nz);
+}
+
+float AAStep(float edge, float x) { float fw = max(fwidth(x), 1e-5); return saturate((x - edge) / fw + 0.5); }
+float AABand(float x, float halfW) { float fw = max(fwidth(x), 1e-5); return saturate((halfW - abs(x)) / fw + 0.5); }
+
+// ---------------- asphalt: u = lateral (m), v = distance (m), aux = half width; vertex col: r rubber, g edge dust
+void MatAsphalt(inout Surface s, float3 wp, float3 uva, float4 vcol) {
+    float u = uva.x, v = uva.y, hw = uva.z;
+    float2 uv = float2(u, v) / 2.0;
+    TexS t = SampleSetAT(asphaltA, asphaltN, asphaltR, uv, wp.xz);
+    // close-range detail: the same scan at 4x frequency, faded out with distance (crisp aggregate near the car)
+    float2 uvD = uv * 3.7 + 0.21;
+    float dFade = saturate(1.5 - length(wp - eyeMain.xyz) / 14.0);
+    if (dFade > 0.01) {
+        TexS d = SampleSet(asphaltA, asphaltN, asphaltR, uvD);
+        float dl = dot(d.albedo, 0.333) / max(dot(t.albedo, 0.333), 1e-3);
+        t.albedo *= lerp(1, clamp(dl, 0.6, 1.5), 0.5 * dFade);
+        t.nxy = lerp(t.nxy, t.nxy + d.nxy * 0.8, dFade);
+        t.rough = lerp(t.rough, d.rough, 0.4 * dFade);
+    }
+    float macro = noiseTex.Sample(sWrap, wp.xz / 140.0).r;
+    float3 alb = t.albedo * 1.0 * (0.85 + 0.3 * macro);
+    // aggregate contrast (the scan was flattened when it was brightened)
+    float l0 = dot(t.albedo, float3(0.33, 0.34, 0.33));
+    alb *= saturate(0.55 + l0 / 0.065 * 0.45);
+    float rough = lerp(0.62, 0.95, t.rough);
+    // laid in strips: slightly different aggregate tone per paving run
+    float run = Hash(float2(floor(v / 160.0), floor(u / 3.6 + 10)));
+    alb *= 0.94 + 0.12 * run;
+    // repairs: darker, smoother rectangular patches
+    float pid = floor(v / 43.0);
+    float ph = Hash(float2(pid, 3.7));
+    if (ph < 0.12) {
+        float c0 = (Hash(float2(pid, 9.1)) - 0.5) * hw * 1.4, w0 = 0.8 + 2.5 * Hash(float2(pid, 1.3));
+        float l0 = 4 + 16 * Hash(float2(pid, 5.5)), s0 = pid * 43.0 + 4 + Hash(float2(pid, 2.2)) * 20;
+        float inPatch = AABand(u - c0, w0) * AABand(v - (s0 + l0 * 0.5), l0 * 0.5);
+        inPatch *= 0.6 + 0.4 * noiseTex.Sample(sWrap, wp.xz / 7.0).g;   // worn, uneven repair, not a flat rectangle
+        alb = lerp(alb, alb * 0.84, inPatch);
+        rough = lerp(rough, rough * 0.9, inPatch);
+    }
+    // sealed cracks (tar snakes): thin dark meandering lines
+    float cr = noiseTex.Sample(sWrap, wp.xz / 19.0).a;
+    float crMask = saturate(noiseTex.Sample(sWrap, wp.xz / 230.0).g * 3 - 1.4);   // only some areas are crack-sealed
+    float crack = AAStep(0.955, cr) * step(abs(u), hw - 0.6) * crMask;
+    alb = lerp(alb, float3(0.02, 0.02, 0.021), crack * 0.8);
+    rough = lerp(rough, 0.6, crack);
+    // racing line rubber: darker, smoother; dust/marbles off line toward the edges
+    float rub = vcol.r * (0.75 + 0.25 * noiseTex.Sample(sWrap, wp.xz / 9.0).b);
+    alb *= 1 - 0.38 * rub;
+    rough = lerp(rough, rough * 0.78, rub);
+    alb = lerp(alb, alb * float3(1.25, 1.18, 1.08), vcol.g * 0.6);
+    // white edge lines (worn paint)
+    float paintN = noiseTex.Sample(sWrap, float2(v / 3.0, u)).b;
+    float edgeL = AABand(abs(u) - (hw - 0.32), 0.075) * saturate(0.55 + paintN);
+    // start / finish line + grid boxes
+    float sl = AABand(v - 0.5, 0.35) * step(abs(u), hw - 0.2);
+    float3 paint = float3(0.62, 0.62, 0.60) * (0.85 + 0.3 * t.albedo.g * 4);
+    alb = lerp(alb, paint, max(edgeL, sl));
+    rough = lerp(rough, 0.55, max(edgeL, sl));
+    s.albedo = alb;
+    s.rough = rough;
+    s.ao = lerp(1, t.ao, 0.8) * vcol.a;
+    s.N = PerturbNormal(s.N, wp, uv, t.nxy, lerp(1.0, 0.45, max(edgeL, max(sl, rub * 0.5))));
+}
+
+// ---------------- kerb: painted concrete, red/white blocks along v
+void MatKerb(inout Surface s, float3 wp, float3 uva, float4 vcol) {
+    float2 uv = float2(uva.x, uva.y) / 1.8;
+    TexS t = SampleSet(concreteA, concreteN, concreteR, uv);
+    float blk = frac(uva.y / 2.0);
+    float fw = fwidth(uva.y / 2.0);
+    float w = smoothstep(0.5 - fw, 0.5 + fw, blk) - smoothstep(1 - fw, 1, blk);
+    float wear = noiseTex.Sample(sWrap, wp.xz / 4.0).b;
+    float3 red = float3(0.42, 0.03, 0.025), white = float3(0.62, 0.62, 0.60);
+    float3 paint = lerp(red, white, w);
+    float3 alb = lerp(paint, t.albedo * 0.5, saturate((wear - 0.62) * 3)) ;
+    alb *= 1 - 0.3 * saturate(vcol.r);  // rubber on the kerb where cars ride it
+    s.albedo = alb * (0.85 + 0.3 * t.albedo.g);
+    s.rough = lerp(0.5, 0.8, t.rough);
+    s.ao = t.ao * vcol.a;
+    s.N = PerturbNormal(s.N, wp, uv, t.nxy, 0.6);
+}
+
+// ---------------- grass verges + terrain (dry Australian summer grass, dirt wear, rock on steep slopes)
+void MatGround(inout Surface s, float3 wp, float3 uva, float4 vcol, bool far) {
+    float2 uvG = wp.xz / 2.5;
+    TexS g = SampleSetAT(grassA, grassN, grassR, uvG, wp.xz);
+    float m1 = noiseTex.Sample(sWrap, wp.xz / 420.0).r, m2 = noiseTex.Sample(sWrap, wp.xz / 85.0).g, m3 = noiseTex.Sample(sWrap, wp.xz / 23.0).b;
+    // dryness / greenness variation (no saturated greens)
+    float dry = saturate(m1 * 1.4 - 0.35 + (far ? 0.2 : -0.1));
+    float3 alb = g.albedo * lerp(float3(0.78, 1.0, 0.95), float3(1.08, 1.0, 0.80), dry);
+    alb *= 0.72 + 0.45 * m2;
+    // clumps / darker tussocks at mid scale (breaks up the flat look at distance)
+    alb *= 0.8 + 0.35 * noiseTex.Sample(sWrap, wp.xz / 9.0).b;
+    // worn dirt patches
+    float dirtW = saturate((m2 * 0.7 + m3 * 0.3 - 0.66) * 6) + vcol.g;
+    if (dirtW > 0.001) {
+        TexS d = SampleSet(dirtA, dirtN, dirtR, wp.xz / 1.5);
+        float hb = saturate(dirtW + (d.height - g.height) * 0.8);
+        g = LerpS(g, d, saturate(hb)); alb = lerp(alb, d.albedo * 0.9, saturate(hb));
+    }
+    // rock on steep terrain (biplanar)
+    float steep = saturate((0.82 - s.Ng.y) * 6) * (1 - vcol.b);
+    if (steep > 0.001) {
+        float2 uvR = abs(s.Ng.x) > abs(s.Ng.z) ? wp.zy / 2.7 : wp.xy / 2.7;
+        TexS r = SampleSet(rockA, rockN, rockR, uvR);
+        float hb = saturate(steep + (r.height - 0.5) * 0.6);
+        g = LerpS(g, r, hb); alb = lerp(alb, r.albedo * float3(0.95, 0.85, 0.75), hb);
+    }
+    // vertex blue: distant ring / skirt beyond the DEM -> forested ridges and paddocks (dark olive with dry patches)
+    if (vcol.b > 0.01) {
+        float m4 = noiseTex.Sample(sWrap, wp.xz / 1700.0).r, m5 = noiseTex.Sample(sWrap, wp.xz / 260.0).g;
+        float3 bush = float3(0.045, 0.055, 0.032) * (0.8 + 0.4 * m5);
+        float3 paddock = g.albedo * float3(1.05, 0.98, 0.78) * 0.9;
+        float3 farAlb = lerp(bush, paddock, saturate((m4 - 0.55) * 4));
+        alb = lerp(alb, farAlb, vcol.b);
+    }
+    s.albedo = alb;
+    s.rough = lerp(0.75, 1.0, g.rough);
+    s.spec = 0.5;
+    s.ao = lerp(1, g.ao, 0.7) * vcol.a;
+    s.N = PerturbNormal(s.N, wp, uvG, g.nxy, 0.9);
+}
+
+void MatDirt(inout Surface s, float3 wp, float4 vcol) {
+    float2 uv = wp.xz / 1.5;
+    TexS d = SampleSetAT(dirtA, dirtN, dirtR, uv, wp.xz);
+    float3 da = d.albedo;
+    da = lerp(dot(da, float3(0.3, 0.5, 0.2)).xxx, da, 0.6) * float3(1.0, 0.95, 0.9);   // dusty, less saturated red-brown
+    s.albedo = da * (0.75 + 0.3 * noiseTex.Sample(sWrap, wp.xz / 50).g);
+    s.rough = lerp(0.8, 1.0, d.rough); s.spec = 0.6; s.ao = d.ao * vcol.a;
+    s.N = PerturbNormal(s.N, wp, uv, d.nxy, 1.0);
+}
+void MatGravel(inout Surface s, float3 wp, float4 vcol) {
+    float2 uv = wp.xz / 2.0;
+    TexS d = SampleSetAT(gravelA, gravelN, gravelR, uv, wp.xz);
+    s.albedo = d.albedo * float3(0.92, 0.88, 0.80);
+    s.rough = lerp(0.6, 0.95, d.rough); s.ao = d.ao * vcol.a;
+    s.N = PerturbNormal(s.N, wp, uv, d.nxy, 1.0);
+}
+
+// ---------------- concrete walls: u along the wall (m), v height above the base (m)
+void MatConcrete(inout Surface s, float3 wp, float3 uva, float4 vcol) {
+    float2 uv = float2(uva.x, -uva.y) / 1.8;
+    TexS t = SampleSet(concreteA, concreteN, concreteR, uv);
+    float3 alb = t.albedo * 0.95;
+    float h = uva.y;
+    // painted sections (white, worn) on some runs
+    float sec = Hash(float2(floor(uva.x / 48.0), 4.2));
+    float wear = noiseTex.Sample(sWrap, float2(uva.x, uva.y * 3) / 5.0).b;
+    if (sec < 0.35) alb = lerp(alb, float3(0.68, 0.68, 0.66), saturate(0.85 - wear * 0.6));
+    // road grime splash at the bottom, tyre rub marks
+    float grime = saturate(1 - h / 0.7) * (0.6 + 0.4 * noiseTex.Sample(sWrap, float2(uva.x / 3, h)).g);
+    alb *= 1 - 0.45 * grime;
+    s.albedo = alb;
+    s.rough = lerp(0.7, 0.95, t.rough);
+    s.ao = t.ao * vcol.a * lerp(0.75, 1, saturate(h / 0.25));
+    s.N = PerturbNormal(s.N, wp, uv, t.nxy, 1.0);
+}
+
+// ---------------- chain-link debris fence: analytic coverage so the wire stays stable at any distance
+// u along (m), v height (m). Returns alpha (coverage).
+float ChainLink(float2 uv) {
+    const float cell = 0.06, wire = 0.0035;
+    float a = (uv.x + uv.y) / cell, b = (uv.x - uv.y) / cell;
+    float w = wire / cell * 1.414;
+    float fa = fwidth(a), fb = fwidth(b);
+    float da = abs(frac(a + 0.5) - 0.5), db = abs(frac(b + 0.5) - 0.5);
+    float ca = saturate((w * 0.5 - da) / max(fa, 1e-4) + 0.5), cb = saturate((w * 0.5 - db) / max(fb, 1e-4) + 0.5);
+    ca = lerp(ca, w, saturate(fa * 1.5 - 0.3)); cb = lerp(cb, w, saturate(fb * 1.5 - 0.3));
+    return 1 - (1 - ca) * (1 - cb);
+}
+
+// ---------------- generic (brand-free) signage: abstract colour fields, stripes, roundels, chevrons (no text/logos)
+// base colour = material colour x vertex colour (already in s.albedo); uva.x = metres along the board,
+// uva.y = 0..1 up the board, uva.z = seed + 1000 * board height in decimetres (0 = 1 m). matP.x adds to the seed.
+float SignBox(float2 p, float2 lo, float2 hi) {
+    float2 fw = max(fwidth(p), 1e-4);
+    float2 a = saturate((p - lo) / fw + 0.5) * saturate((hi - p) / fw + 0.5);
+    return a.x * a.y;
+}
+void MatSign(inout Surface s, float3 uva) {
+    float seed = fmod(uva.z, 1000) + matP.x;
+    float H = max(floor(uva.z / 1000) * 0.1, 0.0); if (H < 0.05) H = 1;
+    float2 p = float2(uva.x, uva.y * H);              // metres on the board
+    float h0 = Hash(float2(seed, 1.7)), h1 = Hash(float2(seed, 5.1)), h2 = Hash(float2(seed, 9.2));
+    float3 c0 = s.albedo;
+    float lum = dot(c0, float3(0.2126, 0.7152, 0.0722));
+    float3 c1 = lum > 0.2 ? float3(0.015, 0.016, 0.02) : float3(0.72, 0.72, 0.70);   // contrasting ink
+    float3 c2 = lerp(float3(0.62, 0.035, 0.02), float3(0.85, 0.45, 0.01), h1);         // accent red .. amber
+    if (abs(c0.r - c2.r) + abs(c0.g - c2.g) < 0.2) c2 = float3(0.01, 0.09, 0.35);
+    float period = max(H * 2.6, 1.2) * (1 + h2);
+    float x = (frac(p.x / period) - 0.5) * period;     // metres from the repeat centre
+    int type = (int)(h0 * 4.0);
+    float ink = 0, acc = 0;
+    if (type == 0) {           // band along the bottom + roundel
+        ink = SignBox(p, float2(-1e4, 0), float2(1e4, H * 0.22));
+        float r = length(float2(x, p.y - H * 0.6)) - H * 0.26;
+        acc = saturate(0.5 - r / max(fwidth(r), 1e-4));
+    } else if (type == 1) {    // diagonal two-tone split
+        float dgl = frac((p.x + p.y * 0.8) / period);
+        ink = SignBox(float2(dgl, 0.5), float2(0.25, 0), float2(0.6, 1));
+    } else if (type == 2) {    // frame + abstract block mark (bars of differing length, not letters)
+        float fr = H * 0.07;
+        ink = 1 - SignBox(float2(frac(p.x / period) * period, p.y), float2(fr, fr), float2(period - fr, H - fr));
+        float b1 = SignBox(float2(x, p.y), float2(-period * 0.3, H * 0.55), float2(period * (0.05 + 0.2 * h1), H * 0.72));
+        float b2 = SignBox(float2(x, p.y), float2(-period * 0.3, H * 0.3), float2(period * 0.3, H * 0.45));
+        acc = max(b1, b2);
+    } else {                   // chevrons
+        float cx = abs(frac(p.x / (H * 0.9)) - 0.5) * 2;
+        float cv = frac((p.y / H) * 1.2 + cx * 0.6);
+        ink = SignBox(float2(cv, 0.5), float2(0.0, 0), float2(0.45, 1)) * SignBox(p, float2(-1e4, H * 0.12), float2(1e4, H * 0.88));
+    }
+    float3 alb = lerp(c0, c1, ink);
+    alb = lerp(alb, c2, acc);
+    // weathering: faint dust toward the bottom, sun-fade
+    alb *= 0.9 + 0.1 * saturate(p.y / max(H, 0.1) + 0.3);
+    s.albedo = alb;
+    s.rough = 0.45; s.spec = 0.8;
+}
+#endif

@@ -9,7 +9,10 @@
 #include "../sim/sim.h"
 #include "../core/ini.h"
 #include "ui.h"
+#include "displays.h"
 #include "../audio/audio.h"
+#include <algorithm>
+#include <vector>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
@@ -105,6 +108,24 @@ static std::vector<View> MakeViews(const DisplaySettings& d, int W, int H, const
     return out;
 }
 
+// Sun direction (toward the sun; x = east, z = north) for the time-of-day presets at Bathurst (33.4 S, February).
+static V3 SunForTimeOfDay(int tod, double* expo, double* haze) {
+    double az, el; // azimuth from north toward east, elevation (deg)
+    switch (tod) {
+        case 0: az = 78; el = 16; *expo = 1.15; *haze = 1.7; break;   // morning
+        case 2: az = 284; el = 7; *expo = 1.45; *haze = 1.35; break;  // golden hour
+        default: az = 25; el = 58; *expo = 1.0; *haze = 1.0; break;  // midday / early afternoon
+    }
+    az *= kDeg; el *= kDeg;
+    return Norm(V3{std::sin(az) * std::cos(el), std::sin(el), std::cos(az) * std::cos(el)});
+}
+
+static Quality QualityFromSettings(const DisplaySettings& d) {
+    Quality q = Quality::Preset(std::clamp(d.quality, 0, 3));
+    q.dynRes = d.dynRes; q.dynTargetFps = (float)d.dynTargetFps; q.resScale = (float)d.resScale;
+    return q;
+}
+
 static void SetFullscreen(HWND hwnd, bool fs) {
     if (fs) {
         HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
@@ -128,21 +149,39 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     if (flag(L"-windowed") || test) settings.disp.fullscreen = false;
     if (test) settings.ffb.enabled = false;
     if (tripleTest) settings.disp.mode = 2;
+    // -bench WxH: offscreen render at WxH, autodrive, cycle the quality presets, log fps / GPU ms per preset.
+    int benchW = 0, benchH = 0;
+    if (const wchar_t* p = cmd ? wcsstr(cmd, L"-bench ") : nullptr) {
+        swscanf(p + 7, L"%dx%d", &benchW, &benchH);
+        if (benchW < 64 || benchH < 64) benchW = benchH = 0;
+    }
+    const bool bench = benchW > 0;
+    if (bench) { test = true; autodrive = true; settings.disp.fullscreen = false; settings.ffb.enabled = false; settings.disp.vsync = false; settings.disp.dynRes = false; settings.disp.mode = 0; }
+    if (const wchar_t* p = cmd ? wcsstr(cmd, L"-preset ") : nullptr) settings.disp.quality = std::clamp(_wtoi(p + 8), 0, 3);
+    if (const wchar_t* p = cmd ? wcsstr(cmd, L"-tod ") : nullptr) settings.disp.timeOfDay = std::clamp(_wtoi(p + 5), 0, 2);
+    const bool multiPass = flag(L"-multipass");
+    const bool quick = flag(L"-quick");
+    // -fovscale X: widen the view for inspecting the cockpit in test screenshots (not geometrically correct)
+    if (const wchar_t* p = cmd ? wcsstr(cmd, L"-fovscale ") : nullptr) settings.disp.fovScale = Clamp(_wtof(p + 10), 0.5, 3.0);
+    // -seat x,y,z: eye offset (cm) for inspection shots
+    if (const wchar_t* p = cmd ? wcsstr(cmd, L"-seat ") : nullptr) swscanf(p + 6, L"%lf,%lf,%lf", &settings.disp.seatX, &settings.disp.seatY, &settings.disp.seatZ);
 
     WNDCLASSEXW wc{sizeof wc}; wc.style = CS_HREDRAW | CS_VREDRAW; wc.lpfnWndProc = WndProc; wc.hInstance = hi;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.lpszClassName = L"APEXSIM";
     RegisterClassExW(&wc);
     HWND hwnd = CreateWindowExW(0, L"APEXSIM", L"APEXSIM", WS_OVERLAPPEDWINDOW, 100, 100, 1600, 900, nullptr, nullptr, hi, nullptr);
     SetFullscreen(hwnd, settings.disp.fullscreen);
-    if (test) { RECT rc{0, 0, tripleTest ? 2880 : 1600, tripleTest ? 540 : 900}; AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
+    if (test) { RECT rc{0, 0, bench ? 640 : (tripleTest ? 2880 : 1600), bench ? 120 : (tripleTest ? 540 : 900)}; AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
                 SetWindowPos(hwnd, HWND_TOP, 40, 40, rc.right - rc.left, rc.bottom - rc.top, SWP_SHOWWINDOW); }
     ShowWindow(hwnd, SW_SHOW);
 
-    if (!gR.Init(hwnd, settings.disp.msaa)) {
+    if (!gR.Init(hwnd, QualityFromSettings(settings.disp), benchW, benchH)) {
         if (test) { FILE* e = fopen("render_error.txt", "w"); if (e) { fputs(gR.LastError().c_str(), e); fclose(e); } }
         else MessageBoxA(hwnd, gR.LastError().c_str(), "APEXSIM - renderer failed", MB_ICONERROR);
         return 1;
     }
+    gR.ForceMultiPass(multiPass);
+    if (const wchar_t* p = cmd ? wcsstr(cmd, L"-debugview ") : nullptr) gR.SetDebugView(_wtoi(p + 11));
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGui::GetIO().IniFilename = nullptr;
@@ -185,6 +224,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     if (shots) { CreateDirectoryW((std::wstring(L"shots")).c_str(), nullptr); tlog = _wfopen(L"shots\\log.txt", L"w"); }
     if (tlog) fprintf(tlog, "track=%s length=%.0f walls=%d terrain=%dx%d\n", track.name.c_str(), track.length, (int)track.walls.size(), track.hfNx, track.hfNz);
 
+    int benchPreset = -1, benchSkip = 0, benchShotPending = -1; bool benchShot[4] = {};
+    std::vector<double> benchFrame[4], benchGpu[4]; std::vector<int> benchGpuLag; long long benchDraws[4] = {}; int benchDrawN[4] = {};
+    int frameNo = 0; double gpuAcc = 0; int gpuN = 0; double cpuAcc = 0; int cpuN = 0; std::vector<double> benchCpu[4]; double benchPass[4][5] = {};
+    if (bench) CreateDirectoryW(L"shots", nullptr);
     SimStatus lastSt;
     UiContext ui; ui.sim = &sim; ui.settings = &settings; ui.carParams = &cp; ui.audioRunning = audio.Running();
     double lastT = QpcSeconds(), fpsAcc = 0; int fpsN = 0;
@@ -235,32 +278,81 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
             headRot = rs.rot * Quat::AxisAngle({1, 0, 0}, ampDeg * kDeg * n(0.0)) * Quat::AxisAngle({0, 0, 1}, 0.6 * ampDeg * kDeg * n(1.3));
         }
         V3 eyeW = rs.pos + rs.rot.Rot(eyeL + hm);
+        // ---- benchmark: cycle presets in 2 s slices over a lap, collect frame + GPU times per preset ----
+        if (bench) {
+            double el = now - tStart;
+            if (el > 4.0) {
+                int slice = (int)((el - 4.0) / 2.0);
+                int want = slice % 4;
+                if (want != benchPreset) {
+                    benchPreset = want; benchSkip = 8;
+                    Quality q = Quality::Preset(want); gR.SetQuality(q);
+                }
+                if (benchSkip > 0) benchSkip--;
+                else benchFrame[benchPreset].push_back(dtF * 1000.0);
+                if (!benchShot[benchPreset] && benchSkip == 0 && slice >= 4 + benchPreset) {
+                    benchShot[benchPreset] = true; benchShotPending = benchPreset;
+                }
+                if (st.laps >= 1 || el > 200) gQuit = true;
+            }
+        }
         FrameParams fp;
         bool triple; double hf, vf, sa;
         fp.views = MakeViews(d, gR.Width(), gR.Height(), headRot, eyeW, triple, hf, vf, sa);
-        fp.exposure = d.exposure; fp.time = now;
-        fp.sunDir = Norm(V3{0.45, 0.62, 0.55});
+        double todExpo = 1, todHaze = 1;
+        fp.sunDir = SunForTimeOfDay(d.timeOfDay, &todExpo, &todHaze);
+        fp.exposure = d.exposure * todExpo; fp.time = now - tStart;
+        fp.haze = todHaze * d.haze; fp.cloudCover = d.cloudCover;
+        fp.altitude = eyeW.y + track.elevBaseAsl;
         ui.triple = triple; ui.hfovDeg = hf; ui.vfovDeg = vf; ui.sideAngleDeg = sa;
         ui.centerW = triple ? gR.Width() / 3.0f : (float)gR.Width();
         ui.centerX = triple ? ui.centerW : 0; ui.height = (float)gR.Height();
-
-        gR.Begin(fp);
-        scene.Draw(gR, rs, cp, st);
-        gR.End();
+        if (gR.Offscreen()) { ui.centerW = (float)gR.Width(); ui.centerX = 0; }
 
         ImGui_ImplDX11_NewFrame(); ImGui_ImplWin32_NewFrame(); ImGui::NewFrame();
+        double cpu0 = QpcSeconds();
+        gR.Begin(fp);
+        scene.Draw(gR, rs, cp, st);
+        RenderCarDisplays(gR, st, cp);
+        gR.End();
+        double cpuMs = (QpcSeconds() - cpu0) * 1000;
+        cpuAcc += cpuMs; cpuN++;
+        if (cpuN >= 30) { ui.cpuMs = cpuAcc / cpuN; cpuAcc = 0; cpuN = 0; }
+        if (bench && benchPreset >= 0 && benchSkip == 0) benchCpu[benchPreset].push_back(cpuMs);
+        if (bench) {
+            // GPU ms for the frame finished kTq frames ago belongs to the preset that was active then
+            benchGpuLag.push_back(benchSkip == 0 ? benchPreset : -1);
+            if (benchGpuLag.size() > 4) {
+                int pr = benchGpuLag.front(); benchGpuLag.erase(benchGpuLag.begin());
+                if (pr >= 0 && gR.GpuMs() > 0) { benchGpu[pr].push_back(gR.GpuMs()); benchDraws[pr] += gR.DrawCalls(); benchDrawN[pr]++; const GpuTimes& g = gR.Gpu(); benchPass[pr][0] += g.sky; benchPass[pr][1] += g.shadows; benchPass[pr][2] += g.mirrors; benchPass[pr][3] += g.main; benchPass[pr][4] += g.post; }
+            }
+            if (benchShotPending >= 0) {
+                const char* nm[4] = {"low", "medium", "high", "ultra"};
+                wchar_t p[96]; swprintf(p, 96, L"shots\\bench_%dx%d_%S.png", benchW, benchH, nm[benchShotPending]);
+                gR.SaveScreenshot(p); benchShotPending = -1;
+                benchSkip = 3;   // the PNG encode stalls this frame: keep it out of the statistics
+            }
+        }
+        frameNo++;
+
+        gpuAcc += gR.GpuMs(); gpuN++;
+        if (gpuN >= 30) { ui.gpu = gR.Gpu(); ui.gpu.total = gpuAcc / gpuN; gpuAcc = 0; gpuN = 0; }
+        ui.drawCalls = gR.DrawCalls(); ui.resScale = gR.ResScale(); ui.multiView = gR.MultiViewSupported() && !multiPass;
         UiDrawHud(ui, st);
         ui.settingsChanged = false;
         UiDrawPanels(ui, st);
         if (ui.settingsChanged) { sim.SetSettings(settings); audio.SetSettings(settings.audio); }
+        if (ui.qualityChanged) { ui.qualityChanged = false; gR.SetQuality(QualityFromSettings(settings.disp)); }
         if (ui.reloadShaders) { ui.reloadShaders = false; ui.renderError = gR.ReloadShaders() ? "" : gR.LastError(); }
         ImGui::Render();
         gR.BindBackBuffer();
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        if (!bench) ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         if (shots) {
             double el = now - tStart;
             if (tlog && el - logT >= 1.0) {
                 logT = el;
+                const GpuTimes& gt = gR.Gpu();
+                fprintf(tlog, "gpu=%.2fms (sky %.2f shadow %.2f mirror %.2f main %.2f post %.2f) draws=%d res=%.2f ", gt.total, gt.sky, gt.shadows, gt.mirrors, gt.main, gt.post, gR.DrawCalls(), gR.ResScale());
                 fprintf(tlog, "t=%5.1f fps=%5.0f phys=%4.0fHz %.3fms v=%5.1f gear=%d rpm=%5.0f lat=%5.2f long=%5.2f s=%6.0f lap=%.2f last=%.3f laps=%d steerNm=%.1f abs=%d tc=%.2f t=%.1f surf=%d%d%d%d alt=%.0f walls=%d/%.1f thr=%.2f brk=%.2f vt=%.0f err=%.1f resets=%d\n",
                         el, ui.fps, st.loopHz, st.physMs, st.tel.speed * 3.6, st.tel.gear, st.tel.rpm, st.tel.latG, st.tel.longG,
                         st.trackS, st.lapTime, st.lastLap, st.laps, st.tel.steerTorqueNm, (int)st.tel.absActive, st.tel.tcCut,
@@ -272,7 +364,14 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
                     dumped = true; fprintf(tlog, "autopilot predicted lap %.2f s\n", st.predictedLap);
                 }
             }
-            if (flatTest) {
+            if (quick) {   // -quick: a few early shots, then exit (fast iteration on visuals)
+                const double qt[] = {3.5, 7, 11, 15};
+                if (shotIdx < 4 && el >= qt[shotIdx]) {
+                    wchar_t p[64]; swprintf(p, 64, L"shots\\quick%d.png", shotIdx);
+                    gR.SaveScreenshot(p); shotIdx++;
+                    if (shotIdx == 4) gQuit = true;
+                }
+            } else if (flatTest) {
                 if (shotIdx < (int)(sizeof shotTimes / sizeof shotTimes[0]) && el >= shotTimes[shotIdx]) {
                     wchar_t p[64]; swprintf(p, 64, L"shots\\shot%d.png", shotIdx);
                     gR.SaveScreenshot(p); shotIdx++;
@@ -292,6 +391,36 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         gR.Present(d.vsync);
     }
 
+    if (bench) {
+        wchar_t p[96]; swprintf(p, 96, L"shots\\bench_%dx%d.txt", benchW, benchH);
+        FILE* bf = _wfopen(p, L"w");
+        if (bf) {
+            const char* nm[4] = {"Low", "Medium", "High", "Ultra"};
+            fprintf(bf, "bench %dx%d (%s, %s) laps=%d\n", benchW, benchH, (double)benchW / benchH >= 4.0 ? "triple" : "single",
+                    gR.MultiViewSupported() && !multiPass ? "single-pass multi-view" : "multi-pass", lastSt.laps);
+            fprintf(bf, "preset   frames  avg_fps  1%%low_fps  frame_ms  gpu_avg_ms  gpu_p99_ms  gpu_fps  draws  cpu_render_ms\n");
+            for (int k = 0; k < 4; k++) {
+                auto& F = benchFrame[k]; auto& G = benchGpu[k];
+                if (F.empty() || G.empty()) { fprintf(bf, "%-8s no data\n", nm[k]); continue; }
+                double fs = 0; for (double x : F) fs += x;
+                std::vector<double> fsrt = F; std::sort(fsrt.begin(), fsrt.end());
+                double p99 = fsrt[std::min(fsrt.size() - 1, (size_t)(fsrt.size() * 0.99))];
+                double gs = 0; for (double x : G) gs += x;
+                std::vector<double> gsrt = G; std::sort(gsrt.begin(), gsrt.end());
+                double g99 = gsrt[std::min(gsrt.size() - 1, (size_t)(gsrt.size() * 0.99))];
+                double favg = fs / F.size(), gavg = gs / G.size();
+                double cs = 0; for (double x : benchCpu[k]) cs += x;
+                fprintf(bf, "%-8s %6zu  %7.1f  %9.1f  %8.2f  %10.2f  %10.2f  %7.1f  %5lld  %6.2f\n", nm[k], F.size(), 1000.0 / favg, 1000.0 / p99, favg, gavg, g99,
+                        1000.0 / gavg, benchDrawN[k] ? benchDraws[k] / benchDrawN[k] : 0LL, benchCpu[k].empty() ? 0.0 : cs / benchCpu[k].size());
+            }
+            fprintf(bf, "\nGPU ms per pass (average): preset  sky  shadows  mirrors  main  post\n");
+            for (int k = 0; k < 4; k++) if (benchDrawN[k]) {
+                double n = benchDrawN[k];
+                fprintf(bf, "%-8s %5.2f  %6.2f  %6.2f  %6.2f  %5.2f\n", nm[k], benchPass[k][0] / n, benchPass[k][1] / n, benchPass[k][2] / n, benchPass[k][3] / n, benchPass[k][4] / n);
+            }
+            fclose(bf);
+        }
+    }
     settings = sim.GetSettings();
     sim.Stop();
     audio.Shutdown();

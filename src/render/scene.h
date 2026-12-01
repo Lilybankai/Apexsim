@@ -1,17 +1,26 @@
 #pragma once
 #include "renderer.h"
+#include "vegetation.h"
+#include "trackside.h"
+#include "cockpit.h"
 #include "../track/track.h"
 #include "../physics/car_params.h"
 #include "../sim/sim.h"
 
-// Static world (track, ground, trackside objects) + the cockpit, built procedurally.
+// Static world (track surface, terrain, verges, walls/fences) built procedurally from the Track, plus the
+// vegetation, trackside props and the cockpit modules.
 class Scene {
 public:
     void Build(Renderer& r, const Track& t, const CarParams& cp);
     void Draw(Renderer& r, const RenderState& s, const CarParams& cp, const SimStatus& st);
 private:
-    int road_ = -1, kerbs_ = -1, ground_ = -1, objects_ = -1, trees_ = -1, boards_ = -1;
-    int verge_ = -1, vergePlain_ = -1, walls_ = -1, fences_ = -1;
-    int cockpit_ = -1, paint_ = -1, wheel_ = -1, wheelDisplay_ = -1, dash_ = -1, glass_ = -1;
-    M4 wheelLocal_;     // steering wheel hub frame in car space
+    void BuildRoad(Renderer& r, const Track& t, const CarParams& cp);
+    void BuildTerrain(Renderer& r, const Track& t);
+    void BuildWalls(Renderer& r, const Track& t);
+    int road_ = -1, kerbs_ = -1, ground_ = -1;
+    int verge_ = -1, vergeDirt_ = -1, vergeGravel_ = -1, walls_ = -1, fences_ = -1, fencePosts_ = -1;
+    bool terrain_ = false;
+    Vegetation vegetation_;
+    Trackside trackside_;
+    Cockpit cockpit_;
 };

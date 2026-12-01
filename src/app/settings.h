@@ -17,6 +17,14 @@ struct DisplaySettings {
     double headMotion = 0.5;    // G-driven head movement (0 off)
     double camShake = 0.5;      // high-frequency camera vibration from road/kerbs/engine (0 off, 1 = strong)
     double exposure = 1.0;
+    // graphics
+    int quality = 2;            // 0 Low, 1 Medium, 2 High, 3 Ultra
+    bool dynRes = false;        // dynamic resolution (keeps the GPU under the target frame time)
+    double dynTargetFps = 120;
+    double resScale = 1.0;      // fixed render scale when dynRes is off
+    int timeOfDay = 1;          // 0 morning, 1 midday, 2 golden hour
+    double cloudCover = 0.4;
+    double haze = 1.0;
 };
 
 struct AppSettings {
