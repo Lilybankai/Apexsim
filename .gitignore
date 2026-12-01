@@ -6,3 +6,5 @@ build/
 render_error.txt
 shots/
 .vs/
+tools/trackgen/cache/
+nul

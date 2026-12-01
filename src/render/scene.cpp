@@ -5,6 +5,13 @@ static double Rand01(uint32_t& s) { s = s * 1664525u + 1013904223u; return (s >>
 
 static M4 BoxXf(V3 c, double yaw = 0) { return M4::FromRT(Quat::AxisAngle({0, 1, 0}, yaw), c); }
 
+// Normal of the road surface at (s, t): slope along + banking across (matters on Bathurst's 16% grades).
+static V3 RoadN(const Track& t, double s, double tt) {
+    V3 f = t.At(s + 1, tt) - t.At(s - 1, tt), rr = t.At(s, tt + 0.5) - t.At(s, tt - 0.5);
+    V3 nn = Norm(Cross(f, rr));
+    return nn.y < 0 ? -nn : nn;
+}
+
 void Scene::Build(Renderer& r, const Track& t, const CarParams& cp) {
     const int n = (int)t.pts.size();
     // ---------------- road ----------------
@@ -15,7 +22,7 @@ void Scene::Build(Renderer& r, const Track& t, const CarParams& cp) {
             double s = i < n ? p.s : t.length;
             for (int side = -1; side <= 1; side += 2) {
                 double tt = side * p.halfWidth;
-                Vertex v; v.p = t.At(p.s, tt); v.n = {0, 1, 0}; v.u = (float)tt; v.v = (float)s; v.aux = (float)p.halfWidth;
+                Vertex v; v.p = t.At(p.s, tt); v.n = RoadN(t, p.s, tt); v.u = (float)tt; v.v = (float)s; v.aux = (float)p.halfWidth;
                 m.v.push_back(v);
             }
         }
@@ -38,7 +45,7 @@ void Scene::Build(Renderer& r, const Track& t, const CarParams& cp) {
                 for (int k = 0; k < 2; k++) {
                     auto vtx = [&](const TrackPoint& P, double kw, double sv, int j) {
                         double tt = side * (P.halfWidth + kw * prof[j][0]);
-                        Vertex v; v.p = t.At(P.s, tt); v.p.y += (float)prof[j][1]; v.n = {0, 1, 0};
+                        Vertex v; v.p = t.At(P.s, tt); v.p.y += (float)prof[j][1]; v.n = RoadN(t, P.s, tt);
                         v.u = (float)tt; v.v = (float)sv; v.aux = (float)P.halfWidth; return v;
                     };
                     Vertex a = vtx(A, kA, A.s, k), b = vtx(A, kA, A.s, k + 1), c = vtx(B, kB, sB, k + 1), d = vtx(B, kB, sB, k);
@@ -51,22 +58,65 @@ void Scene::Build(Renderer& r, const Track& t, const CarParams& cp) {
         }
         kerbs_ = r.CreateMesh(m);
     }
-    // ---------------- ground + distant hills ----------------
+    // ---------------- ground: DEM terrain (real tracks) or flat plane (test circuit) + distant hills ----------------
     V3 c{};
     for (auto& p : t.pts) c += p.p;
     c = c / (double)n;
+    const bool terrain = !t.hf.empty();
     {
         MeshCPU m;
-        const double R = 2600, gy = t.groundY - 0.03;
+        const double R = terrain ? 9000 : 2600, gy = t.groundY - (terrain ? 25.0 : 0.03);
         const int N = 64;
-        // grid so fog/vertex precision is fine
-        for (int z = 0; z <= N; z++) for (int x = 0; x <= N; x++) {
-            Vertex v; v.p = V3{c.x - R + 2 * R * x / N, gy, c.z - R + 2 * R * z / N}; v.n = {0, 1, 0};
-            m.v.push_back(v);
-        }
-        for (int z = 0; z < N; z++) for (int x = 0; x < N; x++) {
-            uint32_t a = z * (N + 1) + x, b = a + 1, d = a + N + 1, e = d + 1;
-            m.i.insert(m.i.end(), {a, d, e, a, e, b});
+        if (!terrain) {
+            for (int z = 0; z <= N; z++) for (int x = 0; x <= N; x++) { // grid so fog/vertex precision is fine
+                Vertex v; v.p = V3{c.x - R + 2 * R * x / N, gy, c.z - R + 2 * R * z / N}; v.n = {0, 1, 0};
+                m.v.push_back(v);
+            }
+            for (int z = 0; z < N; z++) for (int x = 0; x < N; x++) {
+                uint32_t a = z * (N + 1) + x, b = a + 1, d = a + N + 1, e = d + 1;
+                m.i.insert(m.i.end(), {a, d, e, a, e, b});
+            }
+        } else {
+            // heightfield mesh (already blended into the road corridor by trackgen)
+            const int nx = t.hfNx, nz = t.hfNz;
+            for (int j = 0; j < nz; j++) for (int i = 0; i < nx; i++) {
+                double x = t.hfX0 + i * t.hfCell, z = t.hfZ0 + j * t.hfCell;
+                Vertex v; v.p = V3{x, (double)t.hf[(size_t)j * nx + i], z}; v.n = t.TerrainN(x, z);
+                m.v.push_back(v);
+            }
+            for (int j = 0; j + 1 < nz; j++) for (int i = 0; i + 1 < nx; i++) {
+                uint32_t a = j * nx + i, b = a + 1, d = a + nx, e = d + 1;
+                m.i.insert(m.i.end(), {a, d, e, a, e, b});
+            }
+            // skirt from the heightfield border down to the far plane, then the far plane as a ring
+            std::vector<V3> edge;
+            for (int i = 0; i < nx - 1; i++) edge.push_back({t.hfX0 + i * t.hfCell, 0, t.hfZ0});
+            for (int j = 0; j < nz - 1; j++) edge.push_back({t.hfX0 + (nx - 1) * t.hfCell, 0, t.hfZ0 + j * t.hfCell});
+            for (int i = nx - 1; i > 0; i--) edge.push_back({t.hfX0 + i * t.hfCell, 0, t.hfZ0 + (nz - 1) * t.hfCell});
+            for (int j = nz - 1; j > 0; j--) edge.push_back({t.hfX0, 0, t.hfZ0 + j * t.hfCell});
+            uint32_t base = (uint32_t)m.v.size();
+            for (auto& e : edge) {
+                V3 out = Norm(V3{e.x - c.x, 0, e.z - c.z});
+                Vertex a; a.p = V3{e.x, t.TerrainH(e.x, e.z), e.z}; a.n = t.TerrainN(e.x, e.z);
+                Vertex b; b.p = V3{e.x + out.x * 1500, gy, e.z + out.z * 1500}; b.n = {0, 1, 0};
+                m.v.push_back(a); m.v.push_back(b);
+            }
+            uint32_t ne = (uint32_t)edge.size();
+            for (uint32_t k = 0; k < ne; k++) {
+                uint32_t a = base + k * 2, b = a + 1, c2 = base + ((k + 1) % ne) * 2, d = c2 + 1;
+                m.i.insert(m.i.end(), {a, c2, d, a, d, b});
+            }
+            // far plane ring out to R
+            uint32_t rb = (uint32_t)m.v.size();
+            for (uint32_t k = 0; k < ne; k++) {
+                V3 e = edge[k]; V3 out = Norm(V3{e.x - c.x, 0, e.z - c.z});
+                Vertex v; v.p = V3{c.x + out.x * R * 0.92, gy, c.z + out.z * R * 0.92}; v.n = {0, 1, 0};
+                m.v.push_back(v);
+            }
+            for (uint32_t k = 0; k < ne; k++) {
+                uint32_t a = base + k * 2 + 1, c2 = base + ((k + 1) % ne) * 2 + 1, o0 = rb + k, o1 = rb + (k + 1) % ne;
+                m.i.insert(m.i.end(), {a, o0, o1, a, o1, c2});
+            }
         }
         // hills ring
         uint32_t base = (uint32_t)m.v.size();
@@ -74,10 +124,10 @@ void Scene::Build(Renderer& r, const Track& t, const CarParams& cp) {
         for (int i = 0; i <= S; i++) {
             double an = 2 * kPi * i / S;
             double h = 60 + 140 * RoadNoise(std::cos(an) * 6, std::sin(an) * 6, 1.0) + 90 * RoadNoise(an * 9, 3.3, 1.0);
-            h = std::max(25.0, h + 80);
+            h = std::max(25.0, h + 80) * (terrain ? 2.0 : 1.0);
             for (int k = 0; k < 3; k++) {
                 double rr = R * (k == 0 ? 0.92 : (k == 1 ? 1.05 : 1.25));
-                double yy = k == 0 ? gy : (k == 1 ? h * 0.75 : h);
+                double yy = k == 0 ? gy : gy + (k == 1 ? h * 0.75 : h);
                 Vertex v; v.p = V3{c.x + std::cos(an) * rr, yy, c.z + std::sin(an) * rr}; v.n = Norm(V3{-std::cos(an) * 0.5, 1, -std::sin(an) * 0.5});
                 v.col = RGBA(0.75f, 0.85f, 0.95f);
                 m.v.push_back(v);
@@ -89,25 +139,103 @@ void Scene::Build(Renderer& r, const Track& t, const CarParams& cp) {
         }
         ground_ = r.CreateMesh(m);
     }
+    // ---------------- verges: strips from the kerb edge out to the wall / terrain, following Query() ----------------
+    // so the visible ground matches what the wheels feel. Grass uses the grass shader; dirt and gravel are tinted.
+    if (terrain) {
+        MeshCPU grass, plain;
+        const uint32_t dirtCol = RGBA(0.30f, 0.22f, 0.14f), gravelCol = RGBA(0.55f, 0.50f, 0.40f);
+        const int K = 5;
+        for (int side = -1; side <= 1; side += 2) {
+            for (int i = 0; i < n; i++) {
+                const TrackPoint& A = t.pts[i]; const TrackPoint& B = t.pts[(i + 1) % n];
+                int surf = side < 0 ? A.surfL : A.surfR;
+                auto outer = [&](const TrackPoint& P) { // strip width: up to the wall (dirt), a gravel trap, or 8 m of grass
+                    double edge = P.halfWidth + (side < 0 ? P.kerbL : P.kerbR), wall = side < 0 ? P.wallL : P.wallR;
+                    double w = surf == SURF_GRAVEL ? 24.0 : 8.0;
+                    return std::make_pair(edge, std::max(edge + 0.5, std::min(edge + w, wall + 0.3)));
+                };
+                auto [eA, oA] = outer(A); auto [eB, oB] = outer(B);
+                double sB = i + 1 < n ? B.s : t.length;
+                MeshCPU& m = surf == SURF_GRASS ? grass : plain;
+                uint32_t col = surf == SURF_GRAVEL ? gravelCol : (surf == SURF_DIRT ? dirtCol : 0xFFFFFFFF);
+                uint32_t k0 = (uint32_t)m.v.size();
+                for (int e = 0; e < 2; e++) {
+                    const TrackPoint& P = e ? B : A; double ed = e ? eB : eA, od = e ? oB : oA, sv = e ? sB : A.s;
+                    for (int k = 0; k <= K; k++) {
+                        double tt = side * (ed + (od - ed) * k / K);
+                        V3 q = t.At(P.s, tt);
+                        GroundHit g = t.Query(q.x, q.z, i);
+                        Vertex v; v.p = V3{q.x, g.h + 0.015 + 0.06 * k / K, q.z}; v.n = g.n; v.col = col; v.u = (float)tt; v.v = (float)sv;
+                        m.v.push_back(v);
+                    }
+                }
+                for (int k = 0; k < K; k++) {
+                    uint32_t a = k0 + k, b = a + 1, d = k0 + K + 1 + k, e2 = d + 1;
+                    m.i.insert(m.i.end(), {a, d, e2, a, e2, b});
+                }
+            }
+        }
+        verge_ = r.CreateMesh(grass);
+        vergePlain_ = r.CreateMesh(plain);
+    }
+    // ---------------- concrete walls + debris fences ----------------
+    if (!t.walls.empty()) {
+        MeshCPU m, f;
+        const uint32_t concrete = RGBA(0.60f, 0.60f, 0.58f), post = RGBA(0.30f, 0.31f, 0.33f), wire = RGBA(0.42f, 0.43f, 0.45f);
+        const double th = 0.14; // half thickness
+        int hint = -1;
+        for (size_t k = 0; k < t.walls.size(); k++) {
+            const Wall& w = t.walls[k];
+            V3 a{w.x0, 0, w.z0}, b{w.x1, 0, w.z1};
+            V3 d = Norm(b - a), nrm{d.z, 0, -d.x};
+            GroundHit ga = t.Query(a.x, a.z, hint), gb = t.Query(b.x, b.z, ga.seg); hint = gb.seg;
+            double ya = ga.h, yb = gb.h;
+            // tiny overlap along the wall so consecutive pieces join without cracks
+            V3 a0 = a - d * 0.02, b0 = b + d * 0.02;
+            V3 A0 = a0 + nrm * th, A1 = a0 - nrm * th, B0 = b0 + nrm * th, B1 = b0 - nrm * th;
+            auto P = [](V3 p, double y) { return V3{p.x, y, p.z}; };
+            double ta = ya + w.h, tb = yb + w.h, ba = ya - 0.4, bb = yb - 0.4;
+            AddQuad(m, P(A0, ba), P(A0, ta), P(B0, tb), P(B0, bb), concrete);
+            AddQuad(m, P(B1, bb), P(B1, tb), P(A1, ta), P(A1, ba), concrete);
+            AddQuad(m, P(A0, ta), P(A1, ta), P(B1, tb), P(B0, tb), concrete);
+            if (k == 0 || std::fabs(t.walls[k - 1].x1 - w.x0) + std::fabs(t.walls[k - 1].z1 - w.z0) > 0.1) // exposed start cap
+                AddQuad(m, P(A1, ba), P(A1, ta), P(A0, ta), P(A0, ba), concrete);
+            if (k + 1 == t.walls.size() || std::fabs(t.walls[k + 1].x0 - w.x1) + std::fabs(t.walls[k + 1].z0 - w.z1) > 0.1)
+                AddQuad(m, P(B0, bb), P(B0, tb), P(B1, tb), P(B1, bb), concrete);
+            if (w.fence > 0) {
+                AddBox(f, BoxXf(P(a, ta + w.fence * 0.5), std::atan2(d.x, d.z)), {0.04f, (float)w.fence * 0.5f, 0.04f}, post);
+                for (int wi = 1; wi <= 6; wi++) { // wires of the debris fence (no alpha blending yet: thin strips)
+                    double hh = w.fence * wi / 6.0;
+                    AddQuad(f, P(a, ta + hh - 0.012), P(a, ta + hh + 0.012), P(b, tb + hh + 0.012), P(b, tb + hh - 0.012), wire, true);
+                }
+            }
+        }
+        walls_ = r.CreateMesh(m);
+        fences_ = r.CreateMesh(f);
+    }
     // ---------------- trackside objects ----------------
     {
         MeshCPU m;
         uint32_t white = RGBA(0.85f, 0.85f, 0.85f), black = RGBA(0.04f, 0.04f, 0.04f), grey = RGBA(0.35f, 0.36f, 0.38f);
         uint32_t tyre = RGBA(0.05f, 0.05f, 0.05f), blue = RGBA(0.1f, 0.25f, 0.65f), red = RGBA(0.7f, 0.08f, 0.06f);
+        const bool walled = !t.walls.empty();
+        auto groundAt = [&](V3 q) { GroundHit g = t.Query(q.x, q.z); return V3{q.x, g.h, q.z}; };
         // curvature for corner detection
         std::vector<double> curv(n);
         for (int i = 0; i < n; i++) curv[i] = Cross(t.pts[(i - 5 + n) % n].fwd, t.pts[(i + 5) % n].fwd).y / 20.0;
         for (int i = 0; i < n; i++) {
             const TrackPoint& p = t.pts[i];
-            // marker posts every 100 m
+            // marker posts every 100 m (just inside the wall if it is close)
             if ((int)(p.s / 100) != (int)(t.pts[(i + n - 1) % n].s / 100) && i > 0) {
                 for (int sd = -1; sd <= 1; sd += 2) {
-                    V3 q = t.At(p.s, sd * (p.halfWidth + 5.0));
+                    double wall = sd < 0 ? p.wallL : p.wallR, off = std::min(p.halfWidth + 5.0, wall - 0.4);
+                    if (off < p.halfWidth + (sd < 0 ? p.kerbL : p.kerbR) + 0.4) continue;
+                    V3 q = groundAt(t.At(p.s, sd * off));
                     AddBox(m, BoxXf(q + V3{0, 0.5, 0}), {0.06f, 0.5f, 0.06f}, white);
                     AddBox(m, BoxXf(q + V3{0, 0.85, 0}), {0.065f, 0.1f, 0.065f}, black);
                 }
             }
-            // corner entry: brake boards on the outside, tyre wall on the outside of the corner
+            // corner entry: brake boards on the outside (skipped where the wall leaves no room)
             bool entry = std::fabs(curv[i]) > 0.010;
             bool before = true;
             for (int k = 1; k <= 60 && before; k++) before = std::fabs(curv[(i - k + n) % n]) < 0.006;
@@ -115,7 +243,10 @@ void Scene::Build(Renderer& r, const Track& t, const CarParams& cp) {
                 int sd = curv[i] > 0 ? -1 : 1; // right turn -> boards on the left
                 for (int b = 1; b <= 3; b++) {
                     double s = p.s - 50.0 * b;
-                    V3 q = t.At(s, sd * (p.halfWidth + 3.5)), fw; t.At(s, 0, &fw);
+                    const TrackPoint& bp = t.pts[((int)(s / (t.length / n)) % n + n) % n];
+                    double wall = sd < 0 ? bp.wallL : bp.wallR;
+                    if (wall < bp.halfWidth + 4.2) continue;
+                    V3 fw; V3 q = groundAt(t.At(s, sd * (bp.halfWidth + 3.5))); t.At(s, 0, &fw);
                     double yaw = std::atan2(fw.x, fw.z);
                     AddBox(m, BoxXf(q + V3{0, 0.6, 0}, yaw), {0.05f, 0.6f, 0.05f}, grey);
                     AddBox(m, BoxXf(q + V3{0, 1.45, 0}, yaw), {0.5f, 0.35f, 0.03f}, white);
@@ -123,8 +254,8 @@ void Scene::Build(Renderer& r, const Track& t, const CarParams& cp) {
                         AddBox(m, BoxXf(q + V3{0, 1.45, 0} + Quat::AxisAngle({0, 1, 0}, yaw).Rot({-0.3 + 0.3 * bar, 0, -0.035}), yaw), {0.07f, 0.28f, 0.01f}, black);
                 }
             }
-            // tyre walls on the outside of corners, 14 m out
-            if (std::fabs(curv[i]) > 0.008 && i % 2 == 0) {
+            // tyre walls on the outside of corners, 14 m out (test circuit only: real tracks have their walls)
+            if (!walled && std::fabs(curv[i]) > 0.008 && i % 2 == 0) {
                 int sd = curv[i] > 0 ? -1 : 1;
                 V3 q = t.At(p.s, sd * (p.halfWidth + 14.0)); V3 fw; t.At(p.s, 0, &fw);
                 double yaw = std::atan2(fw.x, fw.z);
@@ -140,8 +271,37 @@ void Scene::Build(Renderer& r, const Track& t, const CarParams& cp) {
             AddBox(m, BoxXf(a + q.Rot({0, 7.2, 0}), yaw), {(float)hw + 0.3f, 0.6f, 0.3f}, RGBA(0.12f, 0.12f, 0.14f));
             AddBox(m, BoxXf(a + q.Rot({0, 7.2, -0.32}), yaw), {(float)hw - 1.0f, 0.4f, 0.02f}, RGBA(0.9f, 0.9f, 0.9f));
         }
-        // pit building (left of the main straight) + grandstand (right)
-        {
+        if (t.hasPits) {
+            // pit building along the far side of the pit lane (footprint line from trackgen), grandstand opposite
+            V3 A = groundAt(t.pitA), B = groundAt(t.pitB), d = B - A; d.y = 0;
+            double L = Len(d), yaw = std::atan2(d.x, d.z);
+            V3 mid = (A + B) * 0.5; double base = std::min(A.y, B.y) - 1.0;
+            Quat q = Quat::AxisAngle({0, 1, 0}, yaw);
+            V3 side = q.Rot({1, 0, 0});
+            GroundHit gm = t.Query(mid.x, mid.z);
+            double away = gm.t > 0 ? 1.0 : -1.0; // building extends away from the track
+            // garages (two storeys) with a roof overhang, plus a control tower block
+            V3 cb{mid.x, base, mid.z}; cb = cb + side * (away * 7.0);
+            AddBox(m, BoxXf(cb + V3{0, 5.0 + (mid.y - base), 0}, yaw), {7.0f, 5.0f + (float)(mid.y - base) * 0.5f, (float)L * 0.5f}, RGBA(0.80f, 0.80f, 0.82f));
+            AddBox(m, BoxXf(cb + V3{0, 10.3 + (mid.y - base), 0} - side * (away * 1.0), yaw), {8.2f, 0.3f, (float)L * 0.5f + 1}, RGBA(0.2f, 0.2f, 0.22f));
+            for (int g = 0; g < 40; g++) { // garage doors facing the pit lane
+                double z = -L * 0.5 + (g + 0.5) * L / 40;
+                AddBox(m, BoxXf(cb - side * (away * 7.02) + q.Rot({0, 2.2 + (mid.y - base), z}), yaw), {0.02f, 1.6f, (float)L / 40 * 0.38f}, RGBA(0.15f, 0.17f, 0.2f));
+            }
+            AddBox(m, BoxXf(cb + V3{0, 14 + (mid.y - base), 0} + q.Rot({0, 0, L * 0.25}), yaw), {6.0f, 4.0f, 12.0f}, RGBA(0.9f, 0.9f, 0.92f));
+            // grandstand on the other side of the straight, behind its wall
+            const TrackPoint& sp = t.pts[gm.seg >= 0 ? gm.seg : 0];
+            double gw = (away > 0 ? sp.wallL : sp.wallR); if (gw > 40) gw = sp.halfWidth + 8;
+            V3 fw; t.At(sp.s, 0, &fw); double gyaw = std::atan2(fw.x, fw.z); Quat gq = Quat::AxisAngle({0, 1, 0}, gyaw);
+            for (int k = 0; k < 8; k++) {
+                V3 gp = groundAt(t.At(sp.s, -away * (gw + 4 + k * 2.0)));
+                AddBox(m, BoxXf(gp + V3{0, 0.8 + k * 1.0, 0}, gyaw), {1.0f, 0.8f + k * 0.5f, 70.0f}, k % 2 ? RGBA(0.25f, 0.3f, 0.5f) : RGBA(0.6f, 0.6f, 0.62f));
+            }
+            V3 gr = groundAt(t.At(sp.s, -away * (gw + 12)));
+            AddBox(m, BoxXf(gr + V3{0, 10.5, 0}, gyaw), {9.5f, 0.25f, 72.0f}, RGBA(0.9f, 0.9f, 0.9f));
+            (void)gq;
+        } else {
+            // pit building (left of the main straight) + grandstand (right): test circuit
             V3 fw; V3 a = t.At(t.length - 120, 0, &fw); double yaw = std::atan2(fw.x, fw.z);
             Quat q = Quat::AxisAngle({0, 1, 0}, yaw);
             double hw = t.pts[0].halfWidth;
@@ -159,12 +319,23 @@ void Scene::Build(Renderer& r, const Track& t, const CarParams& cp) {
     {
         MeshCPU m; uint32_t seed = 12345;
         int placed = 0;
-        for (int tries = 0; tries < 30000 && placed < 2600; tries++) {
-            double ang = Rand01(seed) * 2 * kPi, rad = 40 + Rand01(seed) * 1100;
-            V3 p{c.x + std::cos(ang) * rad * 1.3, t.groundY, c.z + std::sin(ang) * rad};
+        const int want = terrain ? 5000 : 2600;
+        double ext = terrain ? 0.5 * std::min(t.hfNx, t.hfNz) * t.hfCell : 1100;
+        for (int tries = 0; tries < 60000 && placed < want; tries++) {
+            double ang = Rand01(seed) * 2 * kPi, rad = 40 + Rand01(seed) * ext;
+            V3 p{c.x + std::cos(ang) * rad * 1.3, 0, c.z + std::sin(ang) * rad};
             GroundHit g = t.Query(p.x, p.z);
-            double hw = g.seg >= 0 ? t.pts[g.seg].halfWidth : 6;
-            if (g.seg >= 0 && std::fabs(g.t) < hw + 28) continue;
+            if (g.seg >= 0) {
+                const TrackPoint& tp = t.pts[g.seg];
+                double wall = g.t > 0 ? tp.wallR : tp.wallL, at = std::fabs(g.t);
+                if (at < tp.halfWidth + 28 && !(wall < 40 && at > wall + 5)) continue; // clear of the road; behind a wall is fine
+            }
+            if (t.hasPits) { // keep the paddock clear
+                V3 a = t.pitA, d = t.pitB - t.pitA; double L2 = d.x * d.x + d.z * d.z;
+                double u = Clamp(((p.x - a.x) * d.x + (p.z - a.z) * d.z) / L2, -0.2, 1.2);
+                if (Len(V3{p.x - a.x - d.x * u, 0, p.z - a.z - d.z * u}) < 70) continue;
+            }
+            p.y = terrain ? t.TerrainH(p.x, p.z) - 0.3 : t.groundY;
             double h = 9 + Rand01(seed) * 12, rr = h * (0.22 + Rand01(seed) * 0.08);
             float tint = 0.75f + 0.5f * (float)Rand01(seed);
             AddTube(m, p, p + V3{0, h * 0.3, 0}, 0.25, 5, RGBA(0.25f, 0.18f, 0.12f));
@@ -276,8 +447,14 @@ void Scene::Draw(Renderer& r, const RenderState& s, const CarParams& cp, const S
     r.Draw(kerbs_, M4::Identity(), kerb);
     Material grass; grass.id = MAT_GRASS;
     r.Draw(ground_, M4::Identity(), grass);
+    if (verge_ >= 0) r.Draw(verge_, M4::Identity(), grass);
     Material plain; plain.rough = 0.7f;
     r.Draw(objects_, M4::Identity(), plain);
+    Material rough; rough.rough = 0.92f;
+    if (vergePlain_ >= 0) r.Draw(vergePlain_, M4::Identity(), rough);
+    if (walls_ >= 0) r.Draw(walls_, M4::Identity(), rough);
+    Material metal; metal.rough = 0.5f; metal.metal = 0.6f;
+    if (fences_ >= 0) r.Draw(fences_, M4::Identity(), metal);
     Material tree; tree.rough = 0.9f;
     r.Draw(trees_, M4::Identity(), tree);
 

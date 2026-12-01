@@ -22,6 +22,10 @@ struct SimStatus {
     double loopHz = 0, physMs = 0;
     double lapTime = 0, lastLap = 0, bestLap = 0; int laps = 0; bool lapValid = true;
     double trackS = 0, trackT = 0;
+    double predictedLap = 0;    // autopilot speed-profile lap estimate (s)
+    int resets = 0;             // autopilot stuck recoveries
+    double autoTarget = 0;      // autopilot target speed (m/s)
+    double lineErr = 0;         // autopilot lateral error to the racing line (m, + = right)
     int absLevel = 0, tcLevel = 0;
     bool paused = false;
     std::string ffbDevice;
@@ -64,7 +68,13 @@ private:
     void Push(const RenderState& r);
     CarInput Autopilot(const CarInput& base);
     void BuildSpeedProfile();
-    std::vector<double> vProfile_;
+    std::vector<double> vProfile_, lineOff_, lineK_;  // per track point: target speed, line offset, |curvature|
+    std::vector<V3> line_;                            // racing line points
+    double predictedLap_ = 0, autoTarget_ = 0, lineErr_ = 0;
+public:
+    // Write the racing line / speed profile (s, offset, |k|, v) for offline inspection. Call after it is built.
+    bool DumpProfile(const char* path) const;
+private:
     std::atomic<bool> autodrive_{false};
 
     HWND hwnd_ = nullptr;

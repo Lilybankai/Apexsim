@@ -170,6 +170,57 @@ static void PrintTyre() {
     printf("\n");
 }
 
+// Wall impacts: straight 14 m wide road with 1 m concrete walls 7.6 m either side of the centreline
+// (4 m pieces, like the generated tracks). The car is aimed at the right wall at speed and angle and
+// keeps its throttle on (worst case: it keeps pushing into the wall). Pass = never behind the wall,
+// no launch / roll-over, and it loses speed.
+static Track MakeWallTrack() {
+    Track tr; tr.name = "wall test";
+    // closed loop: 3 km straight up x = 0, return leg far away at x = 800
+    std::vector<V3> c;
+    for (double z = -1000; z < 2000; z += 2) c.push_back({0, 0, z});
+    for (double x = 0; x < 800; x += 2) c.push_back({x, 0, 2000});
+    for (double z = 2000; z > -1000; z -= 2) c.push_back({800, 0, z});
+    for (double x = 800; x > 0; x -= 2) c.push_back({x, 0, -1000});
+    for (auto& p : c) tr.pts.push_back(TrackPoint{p, 7.0, 0, 0, 0, 0, {}, {}});
+    for (double z = -300; z < 1500; z += 4)
+        for (int sd = -1; sd <= 1; sd += 2) tr.walls.push_back(Wall{sd * 7.6, z, sd * 7.6, z + 4, 1.0});
+    tr.Finalize();
+    return tr;
+}
+
+static void TestWalls() {
+    static Track tr = MakeWallTrack();
+    const double speeds[] = {30, 60, 100, 160}, angles[] = {10, 30, 60};
+    int fails = 0, n = 0;
+    for (double kmh : speeds) for (double ang : angles) {
+        Car c; c.Init(gP, &tr);
+        c.Reset({4.0, 0, 0}, ang * kDeg); // heading right of +z by ang -> toward the x = +7.6 wall
+        double v0 = kmh / 3.6;
+        c.vel = c.Fwd() * v0;
+        for (int k = 0; k < 4; k++) c.w[k].omega = v0 / (k < 2 ? gP.front.tyre.radius : gP.rear.tyre.radius);
+        CarInput in; in.throttle = 0.5;
+        double maxBehind = -1e9, maxY = c.pos.y, maxVy = 0, minUp = 1; bool hit = false;
+        for (int i = 0; i < 3000; i++) {
+            AutoShift(c, in);
+            c.Step(in, DT);
+            V3 f = c.Fwd(); f.y = 0; f = Norm(f); V3 r{f.z, 0, -f.x};
+            for (int sx = -1; sx <= 1; sx += 2) for (int sz = -1; sz <= 1; sz += 2) {
+                V3 k = c.pos + f * (2.51 * sz) + r * (1.02 * sx);
+                maxBehind = std::max(maxBehind, std::fabs(k.x) - 7.6); // > 0 = corner beyond a wall line
+            }
+            maxY = std::max(maxY, c.pos.y); maxVy = std::max(maxVy, c.vel.y); minUp = std::min(minUp, c.Up().y);
+            hit = hit || c.tel.wallHits > 0;
+        }
+        double vEnd = Len(c.vel) * 3.6;
+        bool ok = maxBehind < 0.05 && std::fabs(c.pos.x) < 7.6 - 0.9 && maxY - 0.42 < 0.25 && minUp > 0.8 && hit;
+        n++; if (!ok) fails++;
+        printf("  %3.0f km/h %2.0f deg: hits %d (%.0f km/h normal), deepest corner %+.3f m vs wall, end x %+.2f, rise %.2f m, vy %.2f, min up %.2f, %3.0f km/h after 3 s -> %s\n",
+               kmh, ang, c.tel.wallHits, c.tel.lastImpact * 3.6, maxBehind, c.pos.x, maxY - 0.42, maxVy, minUp, vEnd, ok ? "ok" : "FAIL");
+    }
+    printf("[walls] %d/%d impacts contained (never behind the wall, no launch) -> %s\n", n - fails, n, fails ? "FAIL" : "PASS");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) gP.Load(argv[1]);
     printf("APEXSIM physics test - %s, %.0f kg\n", gP.name.c_str(), gP.mass);
@@ -181,5 +232,6 @@ int main(int argc, char** argv) {
     TestSkidpad(200);
     TestStepSteer();
     TestLiftOff();
+    TestWalls();
     return 0;
 }

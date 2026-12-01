@@ -45,6 +45,9 @@ struct CarTelemetry {
     double tcCut = 0;          // 0..1 how much torque TC is removing
     bool absActive = false, tcActive = false, limiter = false;
     double engineTorque = 0, wheelTorque = 0;
+    int wallHits = 0;          // wall impacts since reset (normal speed > 1 m/s)
+    double lastImpact = 0;     // m/s normal speed of the last impact
+    bool wallContact = false;  // touching a wall this tick
 };
 
 class Car {
@@ -73,6 +76,7 @@ public:
 
 private:
     void Substep(const CarInput& in, double h);
+    void WallCollide(double h);
     double EngineTorque(double omega, double throttle) const;
     void Shifts(const CarInput& in);
 
@@ -85,4 +89,5 @@ private:
     int pendingGear_ = 1; bool shiftIsUp_ = true;
     bool prevUp_ = false, prevDown_ = false;
     V3 prevVel_; bool havePrev_ = false;
+    double wallHitLatch_ = 0;
 };

@@ -69,6 +69,67 @@ void Track::Finalize() {
         for (int z = std::max(0, z0); z <= std::min(nz_ - 1, z1); z++)
             for (int x = std::max(0, x0); x <= std::min(nx_ - 1, x1); x++) grid_[(size_t)z * nx_ + x].segs.push_back(i);
     }
+    // wall grid: a wall is listed in every cell it passes within 4 m of, so one lookup at the car's
+    // centre finds every wall its body (half diagonal ~2.7 m) can touch
+    wallGrid_.clear(); wNx_ = wNz_ = 0;
+    if (!walls.empty()) {
+        double wx0 = DBL_MAX, wz0 = DBL_MAX, wx1 = -DBL_MAX, wz1 = -DBL_MAX;
+        for (auto& w : walls) { wx0 = std::min({wx0, w.x0, w.x1}); wz0 = std::min({wz0, w.z0, w.z1}); wx1 = std::max({wx1, w.x0, w.x1}); wz1 = std::max({wz1, w.z0, w.z1}); }
+        const double r = 4.0;
+        wMinX_ = wx0 - r - wCell_; wMinZ_ = wz0 - r - wCell_;
+        wNx_ = (int)((wx1 - wMinX_ + r) / wCell_) + 2; wNz_ = (int)((wz1 - wMinZ_ + r) / wCell_) + 2;
+        wallGrid_.assign((size_t)wNx_ * wNz_, {});
+        for (int k = 0; k < (int)walls.size(); k++) {
+            const Wall& w = walls[k];
+            int x0 = (int)((std::min(w.x0, w.x1) - r - wMinX_) / wCell_), x1 = (int)((std::max(w.x0, w.x1) + r - wMinX_) / wCell_);
+            int z0 = (int)((std::min(w.z0, w.z1) - r - wMinZ_) / wCell_), z1 = (int)((std::max(w.z0, w.z1) + r - wMinZ_) / wCell_);
+            for (int z = std::max(0, z0); z <= std::min(wNz_ - 1, z1); z++)
+                for (int x = std::max(0, x0); x <= std::min(wNx_ - 1, x1); x++) wallGrid_[(size_t)z * wNx_ + x].push_back(k);
+        }
+        // track-facing normals (toward the nearest centreline point) and free ends
+        for (auto& w : walls) {
+            double dx = w.x1 - w.x0, dz = w.z1 - w.z0, L = std::max(1e-6, std::sqrt(dx * dx + dz * dz));
+            double nx = dz / L, nz = -dx / L, mx = 0.5 * (w.x0 + w.x1), mz = 0.5 * (w.z0 + w.z1);
+            GroundHit g = Query(mx, mz);
+            double side = 1;
+            if (g.seg >= 0) { const V3& c = pts[g.seg].p; side = (c.x - mx) * nx + (c.z - mz) * nz >= 0 ? 1 : -1; }
+            w.nx = nx * side; w.nz = nz * side;
+        }
+        for (int k = 0; k < (int)walls.size(); k++) {
+            Wall& w = walls[k];
+            for (int j : WallsNear(w.x0, w.z0)) if (j != k) {
+                const Wall& o = walls[j];
+                if (std::fabs(o.x1 - w.x0) + std::fabs(o.z1 - w.z0) < 0.05 || std::fabs(o.x0 - w.x0) + std::fabs(o.z0 - w.z0) < 0.05) w.endA = false;
+            }
+            for (int j : WallsNear(w.x1, w.z1)) if (j != k) {
+                const Wall& o = walls[j];
+                if (std::fabs(o.x0 - w.x1) + std::fabs(o.z0 - w.z1) < 0.05 || std::fabs(o.x1 - w.x1) + std::fabs(o.z1 - w.z1) < 0.05) w.endB = false;
+            }
+        }
+    }
+}
+
+const std::vector<int>& Track::WallsNear(double x, double z) const {
+    static const std::vector<int> none;
+    if (wallGrid_.empty()) return none;
+    int cx = (int)std::floor((x - wMinX_) / wCell_), cz = (int)std::floor((z - wMinZ_) / wCell_);
+    if (cx < 0 || cz < 0 || cx >= wNx_ || cz >= wNz_) return none;
+    return wallGrid_[(size_t)cz * wNx_ + cx];
+}
+
+double Track::TerrainH(double x, double z) const {
+    if (hf.empty()) return groundY;
+    double fx = Clamp((x - hfX0) / hfCell, 0.0, hfNx - 1.001), fz = Clamp((z - hfZ0) / hfCell, 0.0, hfNz - 1.001);
+    int i = (int)fx, j = (int)fz; double u = fx - i, v = fz - j;
+    const float* r0 = &hf[(size_t)j * hfNx + i]; const float* r1 = r0 + hfNx;
+    return Lerp(Lerp((double)r0[0], (double)r0[1], u), Lerp((double)r1[0], (double)r1[1], u), v);
+}
+
+V3 Track::TerrainN(double x, double z) const {
+    if (hf.empty()) return {0, 1, 0};
+    const double e = 2.0;
+    double dx = TerrainH(x + e, z) - TerrainH(x - e, z), dz = TerrainH(x, z + e) - TerrainH(x, z - e);
+    return Norm(V3{-dx, 2 * e, -dz});
 }
 
 // Squared horizontal distance from (x,z) to segment i; u = 0..1 along, t = signed lateral (+ right).
@@ -84,9 +145,31 @@ double Track::ProjectSeg(int i, double x, double z, double& t, double& u) const 
     return ex * ex + ez * ez;
 }
 
+// Ground height at (x,z) using centreline segment `seg`: road (+bank, kerb lip), blending to the
+// terrain over 6 m beyond the kerb. surf/blend are optional outputs.
+double Track::SurfaceH(int seg, double x, double z, int* surf, double* blend) const {
+    int n = (int)pts.size();
+    double t, u; ProjectSeg(seg, x, z, t, u);
+    const TrackPoint& A = pts[seg]; const TrackPoint& B = pts[(seg + 1) % n];
+    double hw = Lerp(A.halfWidth, B.halfWidth, u), bank = Lerp(A.bank, B.bank, u);
+    double kerbW = t > 0 ? Lerp(A.kerbR, B.kerbR, u) : Lerp(A.kerbL, B.kerbL, u);
+    double roadH = Lerp(A.p.y, B.p.y, u) - std::tan(bank) * t;
+    double at = std::fabs(t), edge = hw + kerbW;
+    int s = SURF_ASPHALT;
+    if (at > edge) s = t > 0 ? (u < 0.5 ? A.surfR : B.surfR) : (u < 0.5 ? A.surfL : B.surfL);
+    else if (at > hw) {
+        s = SURF_KERB;
+        double k = (at - hw) / std::max(0.05, kerbW); // raised kerb profile: up to 25 mm, ramped
+        roadH += 0.025 * std::sin(Clamp(k, 0.0, 1.0) * kPi * 0.5 + 0.3);
+    }
+    double b = Smoothstep(edge, edge + 6.0, at);
+    if (surf) *surf = s;
+    if (blend) *blend = b;
+    return b > 0 ? roadH * (1 - b) + TerrainH(x, z) * b : roadH;
+}
+
 GroundHit Track::Query(double x, double z, int hint) const {
     GroundHit g;
-    g.h = groundY;
     int n = (int)pts.size();
     int best = -1; double bestD = DBL_MAX, bestT = 0, bestU = 0;
     auto test = [&](int i) { double t, u, d = ProjectSeg(i, x, z, t, u); if (d < bestD) { bestD = d; best = i; bestT = t; bestU = u; } };
@@ -95,34 +178,24 @@ GroundHit Track::Query(double x, double z, int hint) const {
         int cx = (int)((x - minX_) / cellSize_), cz = (int)((z - minZ_) / cellSize_);
         if (cx >= 0 && cz >= 0 && cx < nx_ && cz < nz_) for (int i : grid_[(size_t)cz * nx_ + cx].segs) test(i);
     }
-    if (best < 0) return g;
+    if (best < 0) { g.h = TerrainH(x, z); g.n = TerrainN(x, z); return g; } // far from the track
     const TrackPoint& A = pts[best]; const TrackPoint& B = pts[(best + 1) % n];
-    double hw = Lerp(A.halfWidth, B.halfWidth, bestU);
-    double bank = Lerp(A.bank, B.bank, bestU);
-    double kL = Lerp(A.kerbL, B.kerbL, bestU), kR = Lerp(A.kerbR, B.kerbR, bestU);
-    double cy = Lerp(A.p.y, B.p.y, bestU);
     g.seg = best; g.t = bestT; g.s = A.s + bestU * Len(B.p - A.p);
-    double at = std::fabs(bestT);
-    double kerbW = bestT > 0 ? kR : kL;
-    // Road surface: centre height + banking. Off the road, blend down to terrain over 6 m.
-    double roadH = cy - std::tan(bank) * bestT;
-    double edge = hw + kerbW;
-    if (at <= hw) g.surface = SURF_ASPHALT;
-    else if (at <= edge) {
-        g.surface = SURF_KERB;
-        // raised kerb profile: up to 25 mm, ramped
-        double k = (at - hw) / std::max(0.05, kerbW);
-        roadH += 0.025 * std::sin(Clamp(k, 0.0, 1.0) * kPi * 0.5 + 0.3);
-    } else g.surface = SURF_GRASS;
-    double blend = Smoothstep(edge, edge + 6.0, at);
-    g.h = roadH * (1 - blend) + groundY * blend;
-    // Normal from finite differences of the analytic surface (cheap enough at 4 kHz * 4 wheels).
-    V3 f = A.fwd, r = A.right;
-    double slopeF = (B.p.y - A.p.y) / std::max(0.1, Len(V3{B.p.x - A.p.x, 0, B.p.z - A.p.z}));
-    double slopeR = -std::tan(bank) * (1 - blend);
-    V3 tf = Norm(f + V3{0, slopeF * (1 - blend), 0});
-    V3 tr = Norm(r + V3{0, slopeR, 0});
-    g.n = Norm(Cross(tf, tr));
+    double blend;
+    g.h = SurfaceH(best, x, z, &g.surface, &blend);
+    if (blend <= 0) {
+        // on the road: analytic normal from the centreline slope and banking
+        double bank = Lerp(A.bank, B.bank, bestU);
+        double slopeF = (B.p.y - A.p.y) / std::max(0.1, Len(V3{B.p.x - A.p.x, 0, B.p.z - A.p.z}));
+        V3 tf = Norm(A.fwd + V3{0, slopeF, 0}), tr = Norm(A.right + V3{0, -std::tan(bank), 0});
+        g.n = Norm(Cross(tf, tr));
+    } else {
+        // verge / terrain: finite differences of the blended surface (only off-road, so rarely paid)
+        const double e = 0.5;
+        double dx = SurfaceH(best, x + e, z, nullptr, nullptr) - SurfaceH(best, x - e, z, nullptr, nullptr);
+        double dz = SurfaceH(best, x, z + e, nullptr, nullptr) - SurfaceH(best, x, z - e, nullptr, nullptr);
+        g.n = Norm(V3{-dx, 2 * e, -dz});
+    }
     if (g.n.y < 0) g.n = -g.n;
     return g;
 }

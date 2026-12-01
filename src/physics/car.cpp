@@ -359,4 +359,80 @@ void Car::Substep(const CarInput& in, double h) {
     Quat qd = dq * rot;
     rot.w += 0.5 * h * qd.w; rot.x += 0.5 * h * qd.x; rot.y += 0.5 * h * qd.y; rot.z += 0.5 * h * qd.z;
     rot.Normalize();
+    WallCollide(h);
+}
+
+// Body vs concrete walls: the body is a horizontal oriented box (5.02 x 2.04 m), walls are 2D segments.
+// Walls are one-sided: every penetration is resolved toward the wall's track-facing normal, with no
+// depth limit, so the car can never be pushed (or tunnel) to the far side; a car that is entirely
+// behind a wall (only possible through a gap) treats that side as its own. Free wall ends are tested
+// against the box too. Impulses act at CoG height, horizontally, and only change yaw rate, so a hit
+// yaws and scrubs the car (time loss) but can never pitch, roll or launch it. At 4 kHz a car at
+// 80 m/s moves 2 cm per substep, far less than the box, so discrete checks don't miss contacts.
+void Car::WallCollide(double h) {
+    tel.wallContact = false;
+    if (!track_) return;
+    const std::vector<int>& ids = track_->WallsNear(pos.x, pos.z);
+    if (ids.empty()) { if (wallHitLatch_ > 0) wallHitLatch_ -= h; return; }
+    V3 f = Fwd(); f.y = 0; f = Norm(f);
+    V3 r{f.z, 0, -f.x};
+    const double hl = 2.51, hw = 1.02;
+    const V3 up = Up();
+    auto yawOnly = [&](const V3& x) { return up * (Dot(x, up) / p_.inertiaYaw); }; // inverse inertia, yaw axis only
+    const double bodyBottom = pos.y - p_.cogHeight + 0.10;
+    for (int pass = 0; pass < 2; pass++) // a correction against one piece can create a contact with its neighbour
+    for (int id : ids) {
+        const Wall& W = track_->walls[id];
+        V3 a{W.x0, 0, W.z0}, b{W.x1, 0, W.z1}, d = b - a;
+        double L = Len(d); if (L < 1e-3) continue;
+        V3 t = d / L, n{W.nx, 0, W.nz};
+        V3 c{pos.x, 0, pos.z};
+        double uc = Dot(c - a, t), dc = Dot(c - a, n);
+        if (uc < -3.5 || uc > L + 3.5) continue;
+        if (dc < -3.0) n = -n;                    // wholly on the far side (came through a gap): keep it there
+        const V3 corner[4] = {c + f * hl + r * hw, c + f * hl - r * hw, c - f * hl + r * hw, c - f * hl - r * hw};
+        const double tolA = W.endA ? 0.0 : 0.3, tolB = W.endB ? 0.0 : 0.3; // joints: overlap so no corner slips between pieces
+        double depth = 0; V3 P, nUse = n;
+        for (const V3& k : corner) {
+            double u = Dot(k - a, t), pen = -Dot(k - a, n);
+            if (u >= -tolA && u <= L + tolB && pen > depth) { depth = pen; P = k; nUse = n; }
+        }
+        for (int e = 0; e < 2; e++) {             // a free wall end poking into the box (nose-on into a wall start)
+            if (!(e ? W.endB : W.endA)) continue;
+            V3 q = e ? b : a, l = q - c;
+            double lx = Dot(l, r), lz = Dot(l, f), px = hw - std::fabs(lx), pz = hl - std::fabs(lz);
+            if (px <= 0 || pz <= 0) continue;
+            V3 dir = px < pz ? r * -Sgn(lx) : f * -Sgn(lz);
+            double pen = std::min(px, pz);
+            if (pen > depth) { depth = pen; P = q; nUse = dir; }
+        }
+        if (depth <= 0) continue;
+        GroundHit gw = track_->Query(P.x + n.x * 0.3, P.z + n.z * 0.3, w[0].hint);
+        if (bodyBottom > gw.h + W.h) continue;    // airborne above the wall top
+        tel.wallContact = true;
+        pos += nUse * (depth + 0.001);           // resolve fully, toward the track side
+        V3 rP{P.x - pos.x, 0, P.z - pos.z};
+        V3 v = vel + Cross(angVel, rP);
+        double vn = Dot(v, nUse);
+        if (vn >= 0) continue;
+        double kN = 1 / p_.mass + Dot(Cross(yawOnly(Cross(rP, nUse)), rP), nUse);
+        double e = vn < -3 ? 0.12 : 0.0;          // small bounce on real hits, none when scraping
+        double jn = -(1 + e) * vn / kN;
+        V3 J = nUse * jn;
+        V3 vt = v - nUse * vn; vt -= up * Dot(vt, up);
+        double vtl = Len(vt);
+        if (vtl > 1e-4) {                         // Coulomb friction (concrete vs bodywork ~0.45)
+            V3 td = vt / vtl;
+            double kT = 1 / p_.mass + Dot(Cross(yawOnly(Cross(rP, td)), rP), td);
+            J -= td * std::min(vtl / kT, 0.45 * jn);
+        }
+        J.y = 0;
+        vel += J / p_.mass;
+        angVel += yawOnly(Cross(rP, J));
+        if (-vn > 1.0) { // one count per hit, however long the scrape that follows
+            if (wallHitLatch_ <= 0) { tel.wallHits++; tel.lastImpact = -vn; } else tel.lastImpact = std::max(tel.lastImpact, -vn);
+        }
+        wallHitLatch_ = 0.3;
+    }
+    if (wallHitLatch_ > 0) wallHitLatch_ -= h;
 }

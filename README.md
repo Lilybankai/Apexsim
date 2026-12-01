@@ -2,7 +2,7 @@
 
 The car is the 2026 BMW M4 GT3 EVO (public specs plus GT3 class estimates). The physics runs at 1 kHz internally, with tyres and drivetrain at 4 kHz. Force feedback comes straight from the tyre and rack physics in the same loop. The view is locked to the cockpit, and the three screens use correct off-axis projection.
 
-The plan and milestones are in [PLAN.md](PLAN.md). **Current milestone: M1. The car drives, on a flat test circuit. Bathurst comes next (M2).**
+The plan and milestones are in [PLAN.md](PLAN.md). **Current milestone: M2. Mount Panorama (Bathurst) is built from OpenStreetMap + SRTM data and is the default track; the flat M1 test circuit is still available with `-track test`.**
 
 ## Run
 
@@ -33,4 +33,5 @@ It opens fullscreen on the primary display, which is your 7680×1440 Surround se
 ## Testing tools
 
 - `build\physics_test.exe` runs headless manoeuvres (skidpad, braking, acceleration, step steer, lift-off) against GT3 targets.
-- `build\APEXSIM.exe -test -autodrive -shots [-triple]` runs windowed with force feedback off. The autopilot laps the track and writes screenshots and a log to `build\shots\`.
+- `build\APEXSIM.exe -test -autodrive -shots [-triple] [-track test]` runs windowed with force feedback off. The autopilot laps the track and writes screenshots and a log to `build\shots\`. On Bathurst it shoots named corners on lap 1 and stops after the second (flying) lap; `log.txt` ends with a `final:` line (lap times, wall hits, resets).
+- `tools\trackgen\` (Node.js, no other dependencies) rebuilds `data\tracks\bathurst\` from OpenStreetMap and OpenTopoData: `node tools\trackgen\fetch_osm.mjs` once, then `node tools\trackgen\trackgen.mjs`. Downloads are cached in `tools\trackgen\cache\`. Sources and licences: `data\tracks\bathurst\CREDITS.txt`.
