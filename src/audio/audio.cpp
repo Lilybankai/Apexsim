@@ -1,5 +1,7 @@
 // APEXSIM procedural audio. Device I/O: miniaudio release tag 0.11.25 (third_party/miniaudio, compiled
-// in miniaudio_impl.cpp). Everything else is synthesised here: no samples.
+// in miniaudio_impl.cpp). Everything else is synthesised here, unless optional local recordings exist in
+// data/sounds (loaded at Init, never in the callback): the granular engine (engine/grains.bin, see
+// GrainBank), legacy engine loops, pop one-shots, tyre/road/wind loops.
 //
 // Structure: the synth renders in fixed 32-sample blocks. Once per block ("control rate", 1.5 kHz) it
 // reads the latest AudioFrame, smooths every continuous parameter (one-pole) and detects events from
@@ -120,14 +122,80 @@ struct Loop {
 constexpr int kMaxLoops = 32;
 // Reference pitches the override samples are assumed to be recorded at (playback rate = synth value / ref).
 constexpr float kRefSqueal = 950, kRefScrub = 380, kRefRoad = 136, kRefKerb = 50, kRefWind = 700;
+
+// Granular recorded engine (engine/grains.bin, made by tools/audioextract/grains.mjs). Every grain is
+// `per` periods of the tracked engine order (K rpm per Hz; 9 periods of the 1.5 order = 3 engine cycles),
+// starts on an engine-cycle start and is level-normalised per state (on load / overrun). The player
+// overlap-adds Hann-windowed grains pitch-synchronously: one output phase (in periods) drives every voice,
+// so overlapping grains from different moments stay aligned period by period at any rpm.
+struct GrainBank {
+    struct G { uint32_t off, len; float rpm, gain; uint8_t st; };
+    std::vector<int16_t> pool;          // mono, zero gaps between grains (Hermite reads never leave a gap)
+    std::vector<G> g;                   // sorted by state then rpm
+    std::vector<float> rpms[2];         // per state (0 overrun, 1 load): grain rpms, ascending
+    int first[2] = {0, 0};              // index of each state's first grain in g
+    float K = 40, lo = 0, hi = 0;       // rpm per Hz of the tracked order; load-set rpm coverage
+    int per = 9, hop = 3;
+    float gain = 1, lowpass = 0;        // level so the loudest state matches the synth; engine.ini [grains]
+    float subGain = 0.5f;               // overrun/load level ratio: load grains standing in for overrun
+    bool Ok() const { return !g.empty() && !rpms[1].empty(); }
+};
+// Loads + validates grains.bin (any inconsistency = not used). Allocation/IO only here (load time).
+bool LoadGrains(const std::string& path, float fs, GrainBank& b) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    if (sz < 64 || sz > (512l << 20)) { fclose(f); return false; }
+    std::vector<uint8_t> d((size_t)sz);
+    size_t got = fread(d.data(), 1, d.size(), f); fclose(f);
+    if (got != d.size() || memcmp(d.data(), "APXGRN01", 8)) return false;
+    auto u32 = [&](size_t o) { uint32_t v; memcpy(&v, &d[o], 4); return v; };
+    auto f32 = [&](size_t o) { float v; memcpy(&v, &d[o], 4); return v; };
+    const uint32_t ver = u32(8), rate = u32(12), per = u32(16), hop = u32(20), n = u32(28), pool = u32(32);
+    const float K = f32(24), scale = f32(36);
+    const size_t rec = 36, recs = 64, pOff = recs + rec * (size_t)n;
+    // the grains are stored at the device rate (48 kHz); any other rate would need resampling: skip
+    if (ver != 1 || per < 2 || per > 64 || hop < 1 || hop >= per || !(K > 1 && K < 1000) || n == 0 || n > 200000 ||
+        std::fabs((float)rate - fs) > 1 || pOff + 2 * (size_t)pool != d.size()) return false;
+    b.pool.resize(pool); memcpy(b.pool.data(), &d[pOff], 2 * (size_t)pool);
+    b.g.clear(); b.g.reserve(n);
+    double eOn = 0, nOn = 0, eOff = 0, nOff = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const size_t o = recs + rec * i;
+        GrainBank::G g{u32(o), u32(o + 4), f32(o + 8), f32(o + 12) * scale, d[o + 32]};
+        if (g.len < 16 || (size_t)g.off < 2 || (size_t)g.off + g.len + 2 > pool || !(g.rpm > 500 && g.rpm < 20000) ||
+            !(g.gain > 0 && g.gain < 1) || g.st > 1) continue;
+        // the stored rpm must match the length: rpm = K * per * rate / len (else the alignment breaks)
+        if (std::fabs(K * per * (float)rate / (float)g.len / g.rpm - 1) > 0.01f) continue;
+        double e = 0; for (uint32_t j = 0; j < g.len; j++) { double v = b.pool[g.off + j] * (double)g.gain; e += v * v; }
+        (g.st ? eOn : eOff) += e; (g.st ? nOn : nOff) += g.len;
+        b.g.push_back(g);
+    }
+    std::sort(b.g.begin(), b.g.end(), [](const GrainBank::G& x, const GrainBank::G& y) { return x.st != y.st ? x.st < y.st : x.rpm < y.rpm; });
+    for (int s = 0; s < 2; s++) b.rpms[s].clear();
+    for (size_t i = 0; i < b.g.size(); i++) { int s = b.g[i].st; if (b.rpms[s].empty()) b.first[s] = (int)i; b.rpms[s].push_back(b.g[i].rpm); }
+    if (b.rpms[1].size() < 8) { b.g.clear(); return false; }
+    b.K = K; b.per = (int)per; b.hop = (int)hop; b.lo = b.rpms[1].front(); b.hi = b.rpms[1].back();
+    // loudest state's grain RMS -> 0.2 (= the synth engine's full-load level; the power-normalised overlap-add
+    // keeps a single grain's level); the overrun set keeps its recorded level relative to it
+    const double rOn = nOn > 0 ? std::sqrt(eOn / nOn) : 0, rOff = nOff > 0 ? std::sqrt(eOff / nOff) : 0;
+    const double mx = std::max(rOn, rOff);
+    b.gain = mx > 1e-9 ? (float)(0.2 / mx) : 0;
+    b.subGain = rOn > 1e-9 && rOff > 1e-9 ? (float)std::min(1.0, rOff / rOn) : 0.5f;
+    return b.gain > 0;
+}
+
 struct SoundBank {
     std::vector<Loop> on, off;     // engine loops, sorted by base rpm
     std::vector<Loop> pops;        // engine/pops/*.wav one-shots
     Loop limiter, squeal, scrub, road, kerb, wind;
+    GrainBank grains;              // engine/grains.bin: takes over from the loops when present
     bool cabin = false;            // engine.ini [engine] cabin=1: apply the cabin muffling to the recordings
     float lowpass = 2500;          // engine.ini [engine] lowpass (Hz, 0 = off) when cabin=0
     int count = 0;
-    bool Engine() const { return !on.empty() || !off.empty(); }
+    bool Grains() const { return grains.Ok(); }
+    bool Engine() const { return !Grains() && (!on.empty() || !off.empty()); }   // loop engine
+    bool Recorded() const { return Grains() || Engine(); }
 };
 
 // Tiny WAV reader: PCM 8/16/24/32-bit int or 32/64-bit float, any channel count (first two kept), any rate
@@ -259,6 +327,13 @@ SoundBank* LoadBank(std::string dir, float fs) {
                 l.gain = 0.3f / pk * pg;
                 b->pops.push_back(std::move(l)); b->count++;
             }
+            // granular engine: replaces the loops; ini [grains] gain (on top of [engine] gain), lowpass
+            // (Hz, default 0 = none: the extractor already gated the hiss, the deep tones stay as recorded)
+            if (LoadGrains(ed + "grains.bin", fs, b->grains)) {
+                b->grains.gain *= (float)(ini.Get("grains", "gain", 1.0) * ini.Get("engine", "gain", 1.0));
+                b->grains.lowpass = (float)ini.Get("grains", "lowpass", 0.0);
+                b->count++;
+            }
         }
         // single-file overrides, RMS-normalised to the synth layer they replace; <folder>.ini [<stem>] gain
         auto one = [&](const char* sub, const char* name, Loop& l, float rms) {
@@ -288,8 +363,12 @@ public:
     AudioStats stats;
 private:
     void BindBank() {   // decorrelate the per-wheel / per-channel read positions
+        for (auto& s : gv) for (auto& v : s) v.gi = -1;
+        gPhase = gNext = 0; gHistN[0] = gHistN[1] = 0;
         if (!bank) return;
-        float lp = bank->lowpass > 100 ? bank->lowpass : fs * 0.45f;
+        const float lpHz = bank->Grains() ? bank->grains.lowpass : bank->lowpass;
+        float lp = lpHz > 100 ? lpHz : fs * 0.45f;
+        gSubLP.Set(1800, fs);   // load grains standing in for missing overrun grains: duller
         recLPL.Set(lp, 0.6f, fs); recLPR.Set(lp, 0.6f, fs); recLP1L.Set(lp * 1.3f, fs); recLP1R.Set(lp * 1.3f, fs);
         for (int i = 0; i < 4; i++) {
             if (bank->squeal.n) sqPos[i] = bank->squeal.Off(0, 0.23 * i);
@@ -370,7 +449,85 @@ private:
     struct PopVoice { int idx = -1; double pos = 0, inc = 1; float amp = 0, delay = 0; } popV[4];
     int lastPop = -1; float popCool = 0;
     SVF recLPL, recLPR; OnePole recLP1L, recLP1R;   // recordings low-pass (3-pole)
+    // ---- granular engine (grains.bin): two streams, [0] overrun, [1] load, crossfaded by load ----
+    // A new grain starts on every stream each `hop` periods of the output phase (= one engine cycle); a grain
+    // lives `per` periods, so 3 overlap (Hann, constant sum 1.5). All voices read at the same phase.
+    struct GVoice { int gi = -1; double onset = 0; bool sub = false; };
+    static constexpr int kGV = 5, kGHist = 8;
+    GVoice gv[2][kGV];
+    float gRho[2][kGV][kGV] = {};      // windowed correlation between overlapping voices (set at spawn)
+    double gPhase = 0, gNext = 0;      // output phase in tracked-order periods; next onset
+    int gHist[2][kGHist] = {}, gHistN[2] = {}, gHistPos[2] = {};
+    Param gOn, gOff, gFade, gTilt;
+    float gCovOff = 1;                 // overrun grains near this rpm (0..1); short = load grains stand in
+    OnePole gSubLP;
+    int PickGrain(int s, float r);
+    void SpawnGrain(int s, double onset, float r);
+    float GrainCorr(const GVoice& a, const GVoice& b) const;
 };
+
+// Correlation of two overlapping voices over their common span, weighted by both windows, read at 32
+// points per period in phase coordinates (a = the newer voice). Feeds the power normalisation in Engine():
+// grains from different moments are partly coherent (rho ~0.4-0.9); a fixed 1/sum(w) let the level swing
+// ~3 dB with every pick, which at low rpm (grain rate < 20 Hz) was a measurable 0.5-15 Hz wander.
+float AudioSynth::GrainCorr(const GVoice& a, const GVoice& b) const {
+    const GrainBank& gb = bank->grains;
+    const float per = (float)gb.per, d = (float)(a.onset - b.onset);
+    if (!(d > 0 && d < per)) return 0;
+    const GrainBank::G& ga = gb.g[a.gi]; const GrainBank::G& gc = gb.g[b.gi];
+    const float span = per - d; const int M = std::max(8, (int)(span * 32));
+    auto lin = [&](const GrainBank::G& g, float u) { float p = u * (float)g.len / per; int i = (int)p; float t = p - (float)i;
+        return (float)gb.pool[g.off + i] + ((float)gb.pool[g.off + i + 1] - (float)gb.pool[g.off + i]) * t; };
+    float sab = 0, saa = 0, sbb = 0;
+    for (int m = 0; m < M; m++) {
+        const float u = ((float)m + 0.5f) * span / (float)M, ub = u + d;
+        const float wa = Sin(u / (2 * per)), wb = Sin(ub / (2 * per)), ww = wa * wa * wb * wb;
+        const float xa = lin(ga, u), xb = lin(gc, ub);
+        sab += ww * xa * xb; saa += ww * xa * xa; sbb += ww * xb * xb;
+    }
+    return Clampf(sab / std::sqrt(saa * sbb + 1e-6f), -0.3f, 1.f);
+}
+
+// Random grain of state s near rpm r: candidates within +-1.5%, widened until there are 32 (up to +-8%; the
+// read rate corrects the pitch), and never one of the last 8 picks of that stream. The pool must be several
+// times the history: with ~13 candidates and a 12-deep history the picks cycled and the level wandered at
+// ~2 Hz (a measurable whoop). Real-time safe: binary search + a few random draws, no allocation.
+int AudioSynth::PickGrain(int s, float r) {
+    const GrainBank& gb = bank->grains;
+    const std::vector<float>& v = gb.rpms[s];
+    const int n = (int)v.size();
+    if (!n) return -1;
+    int lo = 0, hi = 0;
+    for (float w = 0.015f;; w *= 1.4f) {
+        lo = (int)(std::lower_bound(v.begin(), v.end(), r / (1 + w)) - v.begin());
+        hi = (int)(std::upper_bound(v.begin(), v.end(), r * (1 + w)) - v.begin());
+        if (hi - lo >= 32 || (w > 0.08f && hi - lo >= 8) || w > 0.3f) break;
+    }
+    if (hi <= lo) { if (lo >= n) { lo = std::max(0, n - 8); hi = n; } else { lo = 0; hi = std::min(n, 8); } }
+    int k = gb.first[s] + lo;
+    for (int tries = 0; tries < 8; tries++) {
+        k = gb.first[s] + lo + std::min(hi - lo - 1, (int)(rng.U() * (float)(hi - lo)));
+        bool seen = false;
+        for (int j = 0; j < gHistN[s]; j++) if (gHist[s][j] == k) { seen = true; break; }
+        if (!seen) break;
+    }
+    gHist[s][gHistPos[s]] = k; gHistPos[s] = (gHistPos[s] + 1) % kGHist; gHistN[s] = std::min(gHistN[s] + 1, kGHist);
+    return k;
+}
+void AudioSynth::SpawnGrain(int s, double onset, float r) {
+    bool sub = false;
+    int k;
+    if (s == 0 && gCovOff < 1 && rng.U() >= gCovOff) { k = PickGrain(1, r); sub = true; }   // no overrun grains here
+    else k = PickGrain(s, r);
+    if (k < 0) return;
+    GVoice* slot = &gv[s][0];
+    for (auto& v : gv[s]) { if (v.gi < 0) { slot = &v; break; } if (v.onset < slot->onset) slot = &v; }   // free, else oldest
+    slot->gi = k; slot->onset = onset; slot->sub = sub;
+    const int a = (int)(slot - gv[s]);
+    for (int j = 0; j < kGV; j++) {
+        gRho[s][a][j] = gRho[s][j][a] = (j == a) ? 1.f : (gv[s][j].gi >= 0 ? GrainCorr(*slot, gv[s][j]) : 0.f);
+    }
+}
 
 AudioSynth::AudioSynth(int r) : rate(r) {
     fs = (float)(r > 8000 ? r : 48000); dt = 1 / fs; dtB = kBlock / fs;
@@ -454,7 +611,8 @@ void AudioSynth::Control(const AudioFrame& f) {
     // turbo: the turbine spins up slower than it spins down, so the whistle lags boost
     const float b = paused ? 0 : Fin(f.boost, 0, 1.5f);
     turb += (b - turb) * C(b > turb ? 0.25f : 0.9f);
-    turboAmt.Go(0.035f * turb * turb * (0.35f + 0.65f * L), C(0.02f));
+    // (half level over the granular engine: the recording already carries the real turbo)
+    turboAmt.Go(0.035f * turb * turb * (0.35f + 0.65f * L) * (bank && bank->Grains() ? 0.5f : 1.f), C(0.02f));
     turboF.Go(2600 + 6400 * turb, C(0.02f));
     turboBP.Set(turboF.s, 8, fs);
     // lift detection (pedal drop from a held peak): blow-off valve + compressor flutter, and primes pops
@@ -481,6 +639,19 @@ void AudioSynth::Control(const AudioFrame& f) {
         lastGearChanges = f.gearChanges;
         clunk.Fire((lastShiftUp ? 0.35f : 0.28f) * (0.8f + 0.4f * rng.U()), 0.002f, fs);
         if (!lastShiftUp && rpm.s > 4000 && rng.U() < 0.5f) Pop(0.5f, 0.007f, 0.01f);
+    }
+    // granular engine: equal-power load/overrun crossfade; the procedural engine takes over below the
+    // recording's lowest rpm (idle, pit lane); +3 dB from low rpm to the limiter (the grains themselves are
+    // level-flat: the camera's AGC made the recorded level drop at high rpm)
+    if (bank && bank->Grains()) {
+        const GrainBank& gb = bank->grains;
+        sGate.Go(onLim && cut ? 0.55f : 1.f, C(0.003f));
+        gFade.Go(SStep(gb.lo * 0.78f, gb.lo * 0.95f, rpm.s), C(0.02f));
+        gOn.Go(std::sin(L * kPiF * 0.5f), C(0.015f)); gOff.Go(std::cos(L * kPiF * 0.5f), C(0.015f));
+        gTilt.Go(0.5f + 0.5f * Clampf(rpm.s / lim, 0, 1.1f), C(0.02f));
+        const auto& v = gb.rpms[0];
+        const int cnt = v.empty() ? 0 : (int)(std::upper_bound(v.begin(), v.end(), rpm.s * 1.05f) - std::lower_bound(v.begin(), v.end(), rpm.s / 1.05f));
+        gCovOff = Clampf((float)(cnt - 2) / 8.f, 0, 1);
     }
     // recorded engine core: equal-power crossfade between the two nearest-rpm loops of each set and
     // between the on (load) and off (overrun) sets; limiter.wav takes over on the limiter if present
@@ -634,6 +805,48 @@ void AudioSynth::Engine(float& L, float& R) {
         for (int c = 0; c < 6; c++) cyl[c] = kCylVar[c] * (1 + 0.06f * rng.N());
     }
     float e = 0, sl = 0, sr = 0;
+    float pw = bank && bank->Engine() ? 0.f : 1.f;   // procedural engine core weight
+    if (bank && bank->Grains()) {
+        const GrainBank& gb = bank->grains;
+        const float gon = gOn.Next(), goff = gOff.Next(), gf = gFade.Next(), gt = gTilt.Next(), gate = sGate.Next();
+        gPhase += (double)r / ((double)gb.K * fs);
+        while (gPhase >= gNext) { SpawnGrain(1, gNext, r); SpawnGrain(0, gNext, r); gNext += gb.hop; }
+        float acc[2] = {0, 0}, accSub = 0;
+        const float per = (float)gb.per, invPer = 1.f / per;
+        for (int s = 0; s < 2; s++) {
+            float w[kGV] = {}, den = 0;
+            for (int k = 0; k < kGV; k++) {
+                GVoice& v = gv[s][k];
+                if (v.gi < 0) continue;
+                const float u = (float)(gPhase - v.onset);
+                if (u >= per) { v.gi = -1; continue; }
+                const GrainBank::G& g = gb.g[v.gi];
+                // position follows the shared phase: grain-local period u maps to u * len / per samples, so
+                // the read rate is rpm / grainRpm and every voice hits its period boundaries together
+                const float pos = u * (float)g.len * invPer;
+                const int i = (int)pos;
+                const int16_t* q = &gb.pool[g.off + (uint32_t)i - 1];
+                const float pp[4] = {(float)q[0], (float)q[1], (float)q[2], (float)q[3]};
+                const float sw = Sin(u * invPer * 0.5f); w[k] = sw * sw;   // sin(pi u/per)^2 = Hann
+                const float x = Loop::At(pp, pos - (float)i) * g.gain * w[k];
+                if (v.sub) accSub += x; else acc[s] += x;
+            }
+            // expected power of the windowed sum of unit-power grains = sum_ij w_i w_j rho_ij: dividing by
+            // its root keeps the level of a single grain whatever the picks' mutual coherence
+            for (int a = 0; a < kGV; a++) if (w[a] > 0) for (int b = 0; b < kGV; b++) if (w[b] > 0) den += w[a] * w[b] * gRho[s][a][b];
+            const float nrm = 1.f / std::sqrt(std::fmax(den, 0.3f));
+            acc[s] *= nrm; if (s == 0) accSub *= nrm;
+        }
+        const float off = acc[0] + gSubLP.Tick(accSub) * gb.subGain;
+        const float gr = (acc[1] * gon + off * goff) * gb.gain * gt * gf * gate;
+        sl += gr; sr += gr;
+        // below the recording's rpm range the synth takes over; level-matched to the grains at the handover
+        // (measured at 3200 rpm: synth load +4 dB louder, synth overrun ~6 dB quieter than the recording)
+        // (only around the handover: idle and the paused engine keep the synth's own level)
+        const float ld = load.s, hz = SStep(gb.lo * 0.6f, gb.lo * 0.78f, r);   // load: control-rate value
+        pw = (1 - gf) * (1 + (2.0f * (1 - ld) + 0.65f * ld - 1) * hz);
+        if (bank->cabin) { e += 0.5f * (sl + sr); sl = sr = 0; }
+    }
     if (bank && bank->Engine()) {
         // recorded core: every loop's read position keeps advancing at rpm/base so a loop that fades
         // in later is already phase-continuous; only loops with weight are actually read
@@ -663,12 +876,12 @@ void AudioSynth::Engine(float& L, float& R) {
             ps += p.L(v.pos) * p.gain * v.amp;
             v.pos += v.inc; if (v.pos >= (double)(p.n - 1)) v.idx = -1;
         }
-        if (bank->Engine() && !bank->cabin) { sl += ps; sr += ps; } else e += ps;
+        if (bank->Recorded() && !bank->cabin) { sl += ps; sr += ps; } else e += ps;
     }
-    if (bank && bank->Engine() && !bank->cabin && bank->lowpass > 100) {   // tame the recordings' hiss
+    if (bank && bank->Recorded() && !bank->cabin && (bank->Grains() ? bank->grains.lowpass : bank->lowpass) > 100) {   // tame the recordings' hiss
         sl = recLP1L.Tick(recLPL.Low(sl)); sr = recLP1R.Tick(recLPR.Low(sr));
     }
-    if (!(bank && bank->Engine())) {
+    if (pw > 1e-4f) {
         // exhaust: additive orders, then a load-dependent soft saturation for rasp / intermodulation
         float tone = 0;
         for (int h = 0; h < kNH; h++) tone += hA[h] * Sin(Wrap(kHk[h] * phase + hOff[h]));
@@ -680,7 +893,7 @@ void AudioSynth::Engine(float& L, float& R) {
         ex += raspBP.Band(rng.N()) * 0.9f * ra * pe * cyl[cy];
         // intake roar: band noise breathing with the firing pulses
         float intk = intakeBP.Band(rng.N()) * in * (0.55f + 0.45f * pe * cyl[cy]) * 1.6f;
-        e = (ex * 0.30f + intk) * eg;
+        e += (ex * 0.30f + intk) * eg * pw;
     }
     // pops / crackles / bark: crack + low exhaust thump
     float exc = 0;

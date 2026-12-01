@@ -705,8 +705,9 @@ static void RealSetChecks() {
         if ((n.rfind("on_", 0) == 0 || n.rfind("off_", 0) == 0) && e.path().extension() == ".wav") nWav++;
     }
     for (auto& e : std::filesystem::directory_iterator(snd + "engine\\pops", ec)) nPop += e.path().extension() == ".wav";
-    printf("  loaded %d files (expected %d on_/off_ loops + %d pops; preview_sweep.wav, report.txt ignored) -> %s\n", nFiles, nWav, nPop,
-           nFiles == nWav + nPop ? "PASS" : "FAIL");
+    const int nGr = std::filesystem::exists(snd + "engine\\grains.bin", ec) ? 1 : 0;
+    printf("  loaded %d files (expected %d on_/off_ loops + %d pops + %d grains.bin; previews, reports ignored) -> %s\n", nFiles, nWav, nPop, nGr,
+           nFiles == nWav + nPop + nGr ? "PASS" : "FAIL");
     // the loops' own texture at steady rpm (no crossfade involved): 50 ms level wander + impulsiveness
     printf("  steady holds (each loop alone, 1.5 s): 50 ms level range / max step, engine-bus kurtosis of d/dt (3 = smooth noise)\n");
     double steadyStep[2] = {0, 0};
@@ -784,6 +785,213 @@ static void RealSetChecks() {
     }
 }
 
+// ---------------- granular recorded engine (data/sounds/engine/grains.bin) ----------------
+// Envelope modulation in 0.5-15 Hz ("whoop"): RMS over a 40 ms Hann window every 10 ms (a plain 10 ms window
+// is shorter than one firing period below ~3500 rpm: it measured the waveform and aliased the cycle
+// pulsation into the band), zero-padded FFT. depth = sqrt2 x band RMS /
+// mean (the equivalent sine AM depth), rate = strongest bin, peak = that bin / median bin, conc = share of the
+// band power within +-0.4 Hz of it. A periodic whoop is deep AND concentrated; random grain texture spreads.
+// (The old loop engine measured depth 0.2-0.4 at 0.5 Hz or 4-8 Hz; target < 0.12, no dominant peak.)
+struct ModResult { double depth = 0, rate = 0, peak = 0, conc = 0; };
+static ModResult EnvMod(const std::vector<float>& pcm, size_t f0, size_t f1) {
+    std::vector<double> env; const int W = 1920;
+    std::vector<double> hw(W); double hs = 0; for (int i = 0; i < W; i++) { hw[i] = 0.5 - 0.5 * std::cos(2 * kPi * (i + 0.5) / W); hs += hw[i]; }
+    for (size_t t = f0; t + W <= f1; t += 480) {
+        double s = 0; for (int i = 0; i < W; i++) { size_t k = 2 * (t + i); s += hw[i] * 0.5 * ((double)pcm[k] * pcm[k] + (double)pcm[k + 1] * pcm[k + 1]); }
+        env.push_back(std::sqrt(s / hs));
+    }
+    const int M = (int)env.size(); ModResult r;
+    if (M < 64) return r;
+    double mean = 0; for (double e : env) mean += e; mean /= M;
+    int n = 1; while (n < M) n *= 2; n *= 2;
+    std::vector<std::complex<double>> a(n); for (int i = 0; i < M; i++) a[i] = env[i] - mean;
+    FFT(a);
+    const double df = 100.0 / n; const int k0 = (int)std::ceil(0.5 / df), k1 = (int)(15 / df);
+    double sum = 0, pmax = 0; int kb = k0; std::vector<double> p;
+    for (int k = k0; k <= k1; k++) { double v = std::norm(a[k]); p.push_back(v); sum += v; if (v > pmax) { pmax = v; kb = k; } }
+    r.depth = std::sqrt(2.0) * std::sqrt(2 * sum / ((double)n * M)) / (mean + 1e-12); r.rate = kb * df;
+    std::vector<double> s = p; std::nth_element(s.begin(), s.begin() + s.size() / 2, s.end()); r.peak = pmax / (s[s.size() / 2] + 1e-30);
+    double nearP = 0; for (int k = k0; k <= k1; k++) if (std::fabs((k - kb) * df) <= 0.4) nearP += p[k - k0];
+    r.conc = nearP / (sum + 1e-30);
+    return r;
+}
+// Clicks: samples where |third difference| exceeds 10x its local (+-5 ms) RMS, 1 ms dead time. Counted on a
+// mono signal over [a, b); returns the count.
+static int ClickCount(const std::vector<float>& m, size_t a, size_t b, double* crest = nullptr) {
+    if (b < a + 600) return 0;
+    std::vector<double> d(b - a, 0.0), cs(b - a + 1, 0.0);
+    for (size_t i = a + 3; i < b; i++) d[i - a] = (double)m[i] - 3.0 * m[i - 1] + 3.0 * m[i - 2] - m[i - 3];   // 3rd difference
+    for (size_t i = 0; i < d.size(); i++) cs[i + 1] = cs[i] + d[i] * d[i];
+    int n = 0; size_t last = 0; double cr = 0;
+    for (size_t i = 2; i < d.size(); i++) {
+        size_t lo = i > 240 ? i - 240 : 0, hi = std::min(d.size(), i + 240);
+        double rms = std::sqrt((cs[hi] - cs[lo]) / (double)(hi - lo));
+        if (rms > 1e-7) cr = std::max(cr, std::fabs(d[i]) / rms);
+        if (rms > 1e-7 && std::fabs(d[i]) > 10 * rms && (n == 0 || i - last > 48)) { n++; last = i; }
+    }
+    if (crest) *crest = std::max(*crest, cr);
+    return n;
+}
+static std::vector<float> Mono(const std::vector<float>& pcm) { std::vector<float> m(pcm.size() / 2); for (size_t i = 0; i < m.size(); i++) m[i] = 0.5f * (pcm[2 * i] + pcm[2 * i + 1]); return m; }
+// Fine peak (Hann, zero-padded x8, parabolic on log power) of n mono samples from frame f0, within [lo, hi] Hz.
+static double PeakFine(const std::vector<float>& pcm, size_t f0, int n, double lo, double hi) {
+    const int N = n * 8; std::vector<std::complex<double>> a(N);
+    for (int i = 0; i < n; i++) a[i] = 0.5 * (pcm[2 * (f0 + i)] + pcm[2 * (f0 + i) + 1]) * (0.5 - 0.5 * std::cos(2 * kPi * i / (n - 1)));
+    FFT(a); Spec s; s.df = (double)FS / N; s.p.resize(N / 2); for (int i = 0; i < N / 2; i++) s.p[i] = std::norm(a[i]);
+    return PeakHz(s, lo, hi);
+}
+// Raw grains.bin reader (for the source-texture reference only; the synth has its own loader).
+struct RawGrains { int per = 0; float K = 0, scale = 0; std::vector<int16_t> pool; struct G { uint32_t off, len; float rpm; uint8_t st; }; std::vector<G> g; };
+static bool ReadRawGrains(const std::string& p, RawGrains& r) {
+    FILE* f = fopen(p.c_str(), "rb"); if (!f) return false;
+    std::vector<uint8_t> d; fseek(f, 0, SEEK_END); d.resize((size_t)ftell(f)); fseek(f, 0, SEEK_SET);
+    bool ok = fread(d.data(), 1, d.size(), f) == d.size(); fclose(f);
+    if (!ok || d.size() < 64 || memcmp(d.data(), "APXGRN01", 8)) return false;
+    uint32_t n, pool; memcpy(&r.per, &d[16], 4); memcpy(&r.K, &d[24], 4); memcpy(&n, &d[28], 4); memcpy(&pool, &d[32], 4); memcpy(&r.scale, &d[36], 4);
+    size_t po = 64 + 36 * (size_t)n; if (po + 2 * (size_t)pool != d.size()) return false;
+    for (uint32_t i = 0; i < n; i++) { RawGrains::G g; size_t o = 64 + 36 * (size_t)i; memcpy(&g.off, &d[o], 4); memcpy(&g.len, &d[o + 4], 4); memcpy(&g.rpm, &d[o + 8], 4); g.st = d[o + 32]; r.g.push_back(g); }
+    r.pool.resize(pool); memcpy(r.pool.data(), &d[po], 2 * (size_t)pool);
+    return true;
+}
+
+static void GranularChecks(bool preview) {
+    const std::string snd = DataDir() + "sounds\\", gpath = snd + "engine\\grains.bin";
+    RawGrains raw;
+    if (!ReadRawGrains(gpath, raw)) { printf("\n(no data/sounds/engine/grains.bin: granular checks skipped)\n"); return; }
+    printf("\n== Granular recorded engine (%s) ==\n", gpath.c_str());
+    {
+        int on = 0, off = 0; float lo[2] = {1e9f, 1e9f}, hi[2] = {0, 0};
+        for (auto& g : raw.g) { (g.st ? on : off)++; lo[g.st] = std::min(lo[g.st], g.rpm); hi[g.st] = std::max(hi[g.st], g.rpm); }
+        Bus probe; probe.Init(1, 0, 0, snd.c_str()); int nf = Audio::OfflineStats(probe.s, false).samplesLoaded; probe.Done();
+        printf("  table: %zu grains (load %d: %.0f-%.0f rpm, overrun %d: %.0f-%.0f rpm), %d periods each, K = %.0f; synth loaded %d files incl. grains.bin\n",
+               raw.g.size(), on, lo[1], hi[1], off, lo[0], hi[0], raw.per, raw.K, nf);
+    }
+    // source texture reference: click rate inside the raw grains (middle 60% of each, no windowing/OLA)
+    double srcClick = 0, srcCrest = 0, outCrest = 0;
+    {
+        std::vector<float> m(raw.pool.size()); for (size_t i = 0; i < m.size(); i++) m[i] = raw.pool[i] * raw.scale;
+        int n = 0; double sec = 0;
+        for (auto& g : raw.g) { size_t a = g.off + g.len / 5, b = g.off + g.len * 4 / 5; n += ClickCount(m, a, b, &srcCrest); sec += (double)(b - a) / FS; }
+        srcClick = n / sec;
+    }
+    // 1. steady holds: whoop metric, clicks, level (granular engine vs the procedural synth)
+    printf("  steady holds, engine bus, 5 s each (first 0.5 s skipped): envelope modulation 0.5-15 Hz / clicks / level\n");
+    // (overrun holds at zero torque: closed throttle -> overrun grains, but no random pop one-shots, which
+    // would dominate a 10 ms envelope and say nothing about the grain bed)
+    printf("    state   rpm  | granular: depth  rate   peak/med conc | clicks/s | RMS dBFS || synth: depth rate  RMS dBFS\n");
+    double worstDepth = 0, worstConc = 0; int whoopFail = 0; double clickMax = 0; uint64_t nanAll = 0, clipAll = 0;
+    double cpuSec = 0, cpuAudio = 0;
+    for (int over = 0; over < 2; over++) for (double r : {3200.0, 3500.0, 4500.0, 5500.0, 6500.0, 7200.0}) {
+        AudioFrame f = BaseFrame(); f.rpm = (float)r;
+        if (over) { f.throttle = f.pedal = 0; f.engineTorque = 0; } else { f.throttle = f.pedal = 1; f.engineTorque = (float)TorqueAt(r); f.boost = 1; }
+        Bus g; g.Init(1, 0, 0, snd.c_str()); Bus s; s.Init(1, 0, 0);
+        auto t0 = std::chrono::high_resolution_clock::now();
+        size_t q = Hold(g, f, 5.0);
+        cpuSec += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count(); cpuAudio += 5.0;
+        Hold(s, f, 5.0);
+        size_t a = q + 24000, e = g.pcm.size() / 2;
+        ModResult mg = EnvMod(g.pcm, a, e), ms = EnvMod(s.pcm, a, e);
+        std::vector<float> m = Mono(g.pcm); double cl = ClickCount(m, a, e, &outCrest) / ((double)(e - a) / FS);
+        if (over == 0 && r == 5500) {   // detector self-test: steps of 1/2 and 1/4 the signal RMS must be caught
+            const float st = (float)Rms(g.pcm, a, e);
+            std::vector<float> mm = m; for (size_t i = a + 48000; i < e; i++) mm[i] += 0.5f * st;
+            for (size_t i = a + 96000; i < e; i++) mm[i] += 0.25f * st;
+            printf("    (click detector self-test: steps of 0.5x and 0.25x the RMS injected -> %d found; the 0.5x one must be)\n", ClickCount(mm, a, e) - ClickCount(m, a, e));
+        }
+        bool whoop = mg.depth >= 0.12 || (mg.peak > 25 && mg.conc > 0.25);
+        whoopFail += whoop; worstDepth = std::max(worstDepth, mg.depth); worstConc = std::max(worstConc, mg.conc); clickMax = std::max(clickMax, cl);
+        printf("    %-7s %4.0f | %14.3f %5.1f Hz %6.1f %5.2f | %7.1f  | %6.1f   || %.3f %4.1f Hz  %6.1f %s\n", over ? "overrun" : "load", r, mg.depth, mg.rate, mg.peak, mg.conc, cl,
+               Db(Rms(g.pcm, a, e)), ms.depth, ms.rate, Db(Rms(s.pcm, a, e)), whoop ? "<- WHOOP" : "");
+        g.Done(); s.Done(); nanAll += g.nan; clipAll += g.clipPost;
+    }
+    printf("  whoop check: worst depth %.3f (target < 0.12), worst concentration %.2f -> %s\n", worstDepth, worstConc, whoopFail ? "FAIL" : "PASS");
+    printf("  clicks (|3rd difference| > 10x local RMS): worst steady %.1f /s vs %.1f /s inside the raw grains themselves; max crest %.1f vs %.1f in the raw grains -> %s\n",
+           clickMax, srcClick, outCrest, srcCrest,
+           clickMax <= srcClick * 1.5 + 1 && outCrest <= srcCrest * 1.2 ? "PASS (no grain-boundary clicks above the recording's own texture)" : "FAIL");
+    // 2. pitch tracking: sweeps; the rendered 1.5 and 3rd orders vs the commanded rpm (4096-sample windows)
+    for (int over = 0; over < 2; over++) {
+        Bus b; b.Init(1, 0, 0, snd.c_str());
+        AudioFrame f = BaseFrame();
+        const double r0 = over ? 7000 : 3000, r1 = over ? 3200 : 7300;
+        if (over) { f.throttle = f.pedal = 0; f.engineTorque = -60; } else { f.throttle = f.pedal = 1; f.engineTorque = 600; f.boost = 1; }
+        f.rpm = (float)r0; Hold(b, f, 0.5);
+        size_t s0 = b.pcm.size() / 2; std::vector<double> cmd;
+        auto t0 = std::chrono::high_resolution_clock::now();
+        for (int k = 0; k < 6000; k++) { f.rpm = (float)(r0 + (r1 - r0) * k / 6000.0); cmd.push_back(f.rpm); b.Render(f, SPT); }
+        cpuSec += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count(); cpuAudio += 6.0;
+        const size_t s1 = b.pcm.size() / 2;
+        double sum15 = 0, max15 = 0, sum3 = 0, max3 = 0; int n = 0, in2 = 0;
+        for (size_t w = s0 + 2048; w + 4096 <= s1; w += 2048) {
+            double r = cmd[std::min(cmd.size() - 1, (w + 2048 - s0) / SPT)];
+            double e15 = r / 40, e3 = r / 20;
+            double p15 = PeakFine(b.pcm, w, 4096, e15 * 0.94, e15 * 1.06), p3 = PeakFine(b.pcm, w, 4096, e3 * 0.94, e3 * 1.06);
+            double er15 = std::fabs(p15 / e15 - 1), er3 = std::fabs(p3 / e3 - 1);
+            sum15 += er15; sum3 += er3; max15 = std::max(max15, er15); max3 = std::max(max3, er3); n++; in2 += std::min(er15, er3) < 0.02;
+        }
+        printf("  pitch, %s sweep %.0f->%.0f rpm in 6 s: order 1.5 err mean %.2f%% max %.2f%%; order 3 err mean %.2f%% max %.2f%%; windows within 2%%: %d/%d -> %s\n",
+               over ? "overrun" : "load", r0, r1, 100 * sum15 / n, 100 * max15, 100 * sum3 / n, 100 * max3, in2, n,
+               (sum15 / n < 0.02 || sum3 / n < 0.02) && in2 >= n * 9 / 10 ? "PASS" : "FAIL");
+        b.Done(); nanAll += b.nan; clipAll += b.clipPost;
+    }
+    printf("  CPU (engine bus incl. grains, %0.f s audio): %.3f s -> %.2f%% of one core\n", cpuAudio, cpuSec, 100 * cpuSec / cpuAudio);
+    printf("  NaN %llu, clipped after limiter %llu -> %s\n", (unsigned long long)nanAll, (unsigned long long)clipAll, nanAll == 0 && clipAll == 0 ? "PASS" : "FAIL");
+    if (!preview) return;
+
+    // 3. preview: a lap-like sequence with the real car physics (pulls through the gears, lifts with pops,
+    // braking with blipped downshifts, part-throttle corners), full mix + engine-only
+    Car c; c.Init(CarParams(), nullptr); c.Reset({0, 0, 0}, 0);
+    CarInput in; AudioFrame fr;
+    Bus mix, eng; mix.Init(1, 1, 1, snd.c_str()); eng.Init(1, 0, 0, snd.c_str());
+    double rSec = 0; int hold = 0;
+    auto kmh = [&]() { return Dot(c.vel, c.Fwd()) * 3.6; };
+    auto straight = [&]() { in.steer = Clamp(-c.angVel.y * 0.5 - Dot(c.vel, c.Right()) * 0.02, -0.2, 0.2); };
+    auto run = [&](const char* name, double maxT, const std::function<bool(double)>& ctl) {
+        double rmin = 1e9, rmax = 0; size_t f0 = mix.pcm.size() / 2; uint64_t pops0 = Audio::OfflineStats(eng.s, false).popsFired;
+        for (double t = 0; t < maxT; t += DT) {
+            in.shiftUp = in.shiftDown = false;
+            if (hold > 0) hold--;
+            if (!ctl(t)) break;
+            c.Step(in, DT); AudioFrameFromCar(c, in.throttle, fr);
+            auto t0 = std::chrono::high_resolution_clock::now();
+            mix.Render(fr, SPT);
+            rSec += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count();
+            eng.Render(fr, SPT);
+            rmin = std::min(rmin, (double)fr.rpm); rmax = std::max(rmax, (double)fr.rpm);
+        }
+        printf("    %-34s %5.2f s  rpm %4.0f-%4.0f  gear %d  %3.0f km/h  engine %5.1f dBFS  pops %llu\n", name, (mix.pcm.size() / 2 - f0) / (double)FS, rmin, rmax, c.gear, kmh(),
+               Db(Rms(eng.pcm, f0, eng.pcm.size() / 2)), (unsigned long long)(Audio::OfflineStats(eng.s, false).popsFired - pops0));
+    };
+    auto upAt = [&](double r, int maxG) { if (hold == 0 && c.tel.rpm > r && c.gear < maxG && c.gear > 0) { in.shiftUp = true; hold = 150; } };
+    auto brakeTo = [&](const char* name, double v, int minG) {
+        run(name, 8, [&](double) { in.throttle = 0; in.brake = 0.9; in.steer = Clamp(-c.angVel.y * 0.5, -0.1, 0.1);
+            if (hold == 0 && c.gear > minG && c.tel.rpm < 5400) { in.shiftDown = true; hold = 450; }
+            return kmh() > v; });
+        in.brake = 0;
+    };
+    printf("  preview (lap-like sequence, real car physics):\n");
+    run("idle", 1.0, [&](double) { in.throttle = 0; return true; });
+    run("launch, pull 1->4", 20, [&](double) { in.throttle = 1; straight(); upAt(6900, 4); return !(c.gear == 4 && c.tel.rpm > 6850); });
+    run("lift (overrun pops)", 0.7, [&](double) { in.throttle = 0; straight(); return true; });
+    brakeTo("brake, blipped downshifts to 2nd", 95, 2);
+    run("corner, part throttle 35%", 1.5, [&](double) { in.throttle = 0.35; straight(); return true; });
+    run("corner exit 60%", 0.8, [&](double) { in.throttle = 0.6; straight(); return true; });
+    run("pull 2->5", 25, [&](double) { in.throttle = 1; straight(); upAt(6900, 5); return !(c.gear == 5 && c.tel.rpm > 6700); });
+    run("lift (overrun pops)", 0.6, [&](double) { in.throttle = 0; straight(); return true; });
+    brakeTo("brake, downshifts to 3rd", 130, 3);
+    run("corner, part throttle 40%", 1.2, [&](double) { in.throttle = 0.4; straight(); return true; });
+    run("pull 3->4", 15, [&](double) { in.throttle = 1; straight(); upAt(6900, 4); return !(c.gear == 4 && c.tel.rpm > 6800); });
+    run("lift and coast (crackle)", 1.6, [&](double) { in.throttle = 0; straight(); return true; });
+    brakeTo("brake, downshifts to 2nd", 70, 2);
+    run("roll off throttle", 1.5, [&](double) { in.throttle = 0; in.brake = 0.2; straight(); return true; });
+    const double sec = mix.pcm.size() / 2.0 / FS;
+    printf("    full-mix render CPU %.2f%% of one core; mix NaN %llu, clipped after limiter %llu\n", 100 * rSec / sec,
+           (unsigned long long)Audio::OfflineStats(mix.s, false).nanCount, (unsigned long long)Audio::OfflineStats(mix.s, false).clipPost);
+    const std::string p1 = snd + "engine\\preview_granular.wav", p2 = snd + "engine\\preview_granular_engine.wav";
+    printf("    wrote %s (full mix, %.1f s): %s\n", p1.c_str(), sec, WriteWav(p1.c_str(), mix.pcm) ? "ok" : "FAILED");
+    printf("    wrote %s (engine bus only): %s\n", p2.c_str(), WriteWav(p2.c_str(), eng.pcm) ? "ok" : "FAILED");
+    mix.Done(); eng.Done();
+}
+
 static int DeviceTest() {
     Audio a;
     a.Shutdown();                         // before Init: must be safe
@@ -804,6 +1012,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-device")) return DeviceTest();
         if (!strcmp(argv[i], "-noise")) { NoiseChecks(); RealSetChecks(); return 0; }
+        if (!strcmp(argv[i], "-granular")) { GranularChecks(true); return 0; }   // + writes the preview WAVs
         if (!strcmp(argv[i], "-wav") && i + 1 < argc) wav = argv[++i];
     }
     printf("APEXSIM audio test - procedural synth, %d Hz stereo, 48 samples per 1 ms physics tick\n", FS);
@@ -851,5 +1060,6 @@ int main(int argc, char** argv) {
     SampleChecks();
     NoiseChecks();
     RealSetChecks();
+    GranularChecks(false);
     return 0;
 }
