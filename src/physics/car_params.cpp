@@ -11,6 +11,8 @@ static void BindTyre(Ini& ini, const std::string& s, TyreParams& t, bool load) {
     ini.Bind(s, "vertK", t.vertK, load); ini.Bind(s, "vertC", t.vertC, load);
     ini.Bind(s, "rollRes", t.rollRes, load); ini.Bind(s, "pneuTrail", t.pneuTrail, load);
     ini.Bind(s, "inertia", t.inertia, load); ini.Bind(s, "optTemp", t.optTemp, load);
+    ini.Bind(s, "tempWindow", t.tempWindow, load); ini.Bind(s, "tempGripLoss", t.tempGripLoss, load);
+    ini.Bind(s, "coldPressure", t.coldPressure, load); ini.Bind(s, "optPressure", t.optPressure, load);
 }
 static void BindAxle(Ini& ini, const std::string& s, AxleParams& a, bool load) {
     ini.Bind(s, "track", a.track, load); ini.Bind(s, "unsprungMass", a.unsprungMass, load);
@@ -19,7 +21,7 @@ static void BindAxle(Ini& ini, const std::string& s, AxleParams& a, bool load) {
     ini.Bind(s, "reboundSlow", a.reboundSlow, load); ini.Bind(s, "reboundFast", a.reboundFast, load);
     ini.Bind(s, "damperKnee", a.damperKnee, load); ini.Bind(s, "arbRate", a.arbRate, load);
     ini.Bind(s, "bumpStopGap", a.bumpStopGap, load); ini.Bind(s, "bumpStopRate", a.bumpStopRate, load);
-    ini.Bind(s, "droopTravel", a.droopTravel, load); ini.Bind(s, "rollCentre", a.rollCentre, load);
+    ini.Bind(s, "droopTravel", a.droopTravel, load); ini.Bind(s, "rollCentre", a.rollCentre, load); ini.Bind(s, "antiTan", a.antiTan, load);
     ini.Bind(s, "staticCamberDeg", a.staticCamberDeg, load); ini.Bind(s, "camberGainDegPerM", a.camberGainDegPerM, load);
     ini.Bind(s, "toeDeg", a.toeDeg, load); ini.Bind(s, "brakeMaxTorque", a.brakeMaxTorque, load);
     BindTyre(ini, s + ".tyre", a.tyre, load);
@@ -41,6 +43,7 @@ static void BindAll(Ini& ini, CarParams& c, bool load) {
     s = "engine";
     ini.Bind(s, "idleRpm", c.idleRpm, load); ini.Bind(s, "limiterRpm", c.limiterRpm, load); ini.Bind(s, "shiftRpm", c.shiftRpm, load);
     ini.Bind(s, "inertia", c.engineInertia, load); ini.Bind(s, "turboLag", c.turboLag, load); ini.Bind(s, "turboShare", c.turboShare, load);
+    ini.Bind(s, "turboAltitudeComp", c.turboAltitudeComp, load);
     ini.Bind(s, "engineBrakeNm", c.engineBrakeNm, load); ini.Bind(s, "powerScale", c.powerScale, load);
     for (int i = 0; i < CarParams::kCurveN; i++) {
         ini.Bind(s, "rpm" + std::to_string(i), c.curveRpm[i], load);

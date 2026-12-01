@@ -26,8 +26,10 @@ struct Wheel {
     double camberG = 0;          // deg to the ground
     double fz = 0, fx = 0, fy = 0, mz = 0, rho = 0, kappa = 0, alphaDeg = 0, mu = 0;
     double slipSpeed = 0;        // contact-patch sliding speed (m/s) for audio/FFB
-    double brakeTq = 0, absMul = 1, roadTq = 0;
-    double tempSurf = 80, tempCore = 80; // deg C (simple; full thermal model later)
+    double brakeTq = 0, absMul = 1, roadTq = 0, absPrevSlip = 0;
+    // tyre thermal model (3 nodes, deg C) + pressure (bar, follows the carcass/air temperature)
+    double tempSurf = 35, tempCore = 35, tempCarcass = 35, pressure = 1.40, gripT = 1.0;
+    double heatAcc = 0;          // sliding friction energy this tick (J), from the substeps
     int surface = SURF_ASPHALT, hint = -1;
     double pen = 0;
     bool contact = false;
@@ -45,6 +47,10 @@ struct CarTelemetry {
     double tcCut = 0;          // 0..1 how much torque TC is removing
     bool absActive = false, tcActive = false, limiter = false;
     double engineTorque = 0, wheelTorque = 0;
+    double boost = 0;          // turbo boost 0..1 (spools with throttle and rpm)
+    double thrEff = 0;         // throttle the engine actually gets (after TC cut, limiter, shift cut / blip)
+    bool shifting = false, shiftingUp = false; // inside a sequential shift (ignition cut on up, blip on down)
+    int gearChanges = 0;       // completed gear changes since start (audio clunk trigger)
     int wallHits = 0;          // wall impacts since reset (normal speed > 1 m/s)
     double lastImpact = 0;     // m/s normal speed of the last impact
     bool wallContact = false;  // touching a wall this tick
@@ -56,8 +62,13 @@ public:
     void Reset(const V3& pos, double yaw);       // places car on the ground at rest
     void Step(const CarInput& in, double dt);    // dt = one physics tick (runs substeps)
     void SetAssists(int abs, int tc) { p_.absLevel = abs; p_.tcLevel = tc; }
+    void SetTyreTemps(double c);                 // all tyre nodes to c (Init: 35 C, i.e. cold-ish)
 
     const CarParams& Params() const { return p_; }
+    // air density at the venue (track.ini air_density, else the car's sea-level default)
+    double AirDensity() const { return track_ && track_->airDensity > 0 ? track_->airDensity : p_.airDensity; }
+    // engine output vs sea level: the turbos' wastegates hold most of the boost at altitude
+    double PowerDensityFactor() const { return 1 - (1 - p_.turboAltitudeComp) * (1 - AirDensity() / 1.20); }
     CarParams& MutParams() { return p_; }        // live tuning (call ReInit after)
     void ReInit();                               // re-derive tyre curves/statics after param edits
 
@@ -77,6 +88,7 @@ public:
 private:
     void Substep(const CarInput& in, double h);
     void WallCollide(double h);
+    void Thermal(double dt);
     double EngineTorque(double omega, double throttle) const;
     void Shifts(const CarInput& in);
 
@@ -85,6 +97,7 @@ private:
     TyreModel tyreF_, tyreR_;
     double sprungMass_ = 0, staticLoad_[4] = {};
     // drivetrain state
+    double brakeP_ = 0;
     double boost_ = 0, tcCut_ = 0, shiftTimer_ = 0, clutchRamp_ = 1, lastDriveTq_ = 0;
     int pendingGear_ = 1; bool shiftIsUp_ = true;
     bool prevUp_ = false, prevDown_ = false;

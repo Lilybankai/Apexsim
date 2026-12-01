@@ -24,9 +24,11 @@ double Ffb::Tick(const FfbSettings& s, const Car& car, double steerDeg, double s
     double kerb = 0, slip = 0, absFx = 0, eng = 0, lock = 0, spin = 0;
     {
         bool onKerb = car.w[FL].surface == SURF_KERB || car.w[FR].surface == SURF_KERB;
-        double f = Clamp(speed * 1.6, 8.0, 45.0);
+        // the physics torque already carries the kerb ridges; this optional layer reinforces the same
+        // rhythm (speed / ridge pitch, a sine, not a square buzz) for bases that soften high frequencies
+        double f = Clamp(speed / kKerbRidgePitch, 8.0, 120.0);
         phKerb_ = std::fmod(phKerb_ + 2 * kPi * f * dt, 2 * kPi);
-        if (onKerb && speed > 2) kerb = s.kerbs * 0.06 * Clamp(speed / 20, 0.0, 1.0) * (std::sin(phKerb_) >= 0 ? 1 : -1);
+        if (onKerb && speed > 2) kerb = s.kerbs * 0.03 * Clamp(speed / 20, 0.0, 1.0) * std::sin(phKerb_);
         // front scrub: grows as fronts approach and pass the peak
         double rho = 0.5 * (car.w[FL].rho + car.w[FR].rho);
         double amt = speed > 3 ? Clamp((rho - 0.85) / 0.6, 0.0, 1.0) : 0.0;

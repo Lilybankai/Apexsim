@@ -6,6 +6,8 @@
 #include <deque>
 #include "../physics/car.h"
 #include "../app/settings.h"
+#include "autopilot.h"
+#include "../audio/audio.h"
 
 struct RenderState {
     double time = 0;            // sim time (s)
@@ -13,6 +15,8 @@ struct RenderState {
     double travel[4] = {}, spin[4] = {}, steer[4] = {};
     double steerWheelDeg = 0;
     V3 accelLocal;              // body-frame acceleration (m/s^2) for head motion
+    double vibRoad = 0;         // RMS of high-passed suspension velocity (m/s): road/kerb texture for camera shake
+    double rpm = 0, throttle = 0, speed = 0;
 };
 
 struct SimStatus {
@@ -23,6 +27,7 @@ struct SimStatus {
     double lapTime = 0, lastLap = 0, bestLap = 0; int laps = 0; bool lapValid = true;
     double trackS = 0, trackT = 0;
     double predictedLap = 0;    // autopilot speed-profile lap estimate (s)
+    double predictedFullLap = 0; // the same at full measured grip (no driver margin)
     int resets = 0;             // autopilot stuck recoveries
     double autoTarget = 0;      // autopilot target speed (m/s)
     double lineErr = 0;         // autopilot lateral error to the racing line (m, + = right)
@@ -32,6 +37,7 @@ struct SimStatus {
     bool haveFfb = false;
     // per-wheel debug
     double fz[4] = {}, slipAngle[4] = {}, slipRatio[4] = {}, rho[4] = {}, travelMm[4] = {}, camber[4] = {};
+    double tempSurf[4] = {}, tempCore[4] = {}, pressure[4] = {}, gripT[4] = {};
     int surface[4] = {};
 };
 
@@ -47,6 +53,7 @@ public:
     // Interpolated state at real time "now" minus a small delay (smooth at any refresh rate).
     RenderState Sample();
 
+    void SetAudio(Audio* a) { audio_ = a; }   // call before Start; frames are pushed every tick
     void ResetCar() { resetReq_ = true; }
     void SetAutodrive(bool a) { autodrive_ = a; }
     bool Autodrive() const { return autodrive_; }
@@ -66,14 +73,10 @@ public:
 private:
     void Run();
     void Push(const RenderState& r);
-    CarInput Autopilot(const CarInput& base);
-    void BuildSpeedProfile();
-    std::vector<double> vProfile_, lineOff_, lineK_;  // per track point: target speed, line offset, |curvature|
-    std::vector<V3> line_;                            // racing line points
-    double predictedLap_ = 0, autoTarget_ = 0, lineErr_ = 0;
+    Autopilot ap_;              // sim thread only
 public:
     // Write the racing line / speed profile (s, offset, |k|, v) for offline inspection. Call after it is built.
-    bool DumpProfile(const char* path) const;
+    bool DumpProfile(const char* path) const { return ap_.DumpProfile(path); }
 private:
     std::atomic<bool> autodrive_{false};
 
@@ -90,6 +93,8 @@ private:
     SimStatus st_;
     std::deque<RenderState> ring_;
     double simTime_ = 0;
+    double tvLp_[4] = {}, vibE_ = 0;   // camera vibration envelope (sim thread)
+    Audio* audio_ = nullptr; AudioFrame af_;   // persistent: the frame helper keeps peak-holds in it
     int64_t qpc0_ = 0;
     Car car_;
     Input input_;

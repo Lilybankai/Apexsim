@@ -1,0 +1,195 @@
+// Racing-line autopilot (testing / lap-time validation). Used by the sim thread (-autodrive) and by
+// tools/physics_test.exe -lap (headless laps of a real track, no window).
+#include "autopilot.h"
+#include <cstdio>
+
+// Racing line + speed profile (autopilot / lap-time validation).
+// Line: minimum-curvature lateral offsets within the road (minus a car-width margin), solved by
+// Gauss-Seidel relaxation coarse-to-fine (strides 32..1 samples) so long corners converge quickly.
+// Speed: per-point limit from lateral grip incl. downforce and vertical curvature (crests unload the
+// car, compressions load it), then backward (braking) and forward (power/traction) passes that share
+// grip with the cornering load (friction ellipse) and include gradient and drag.
+void Autopilot::Build(const Track& t, const Car& car) {
+    track_ = &t;
+    const CarParams& p = car.Params();
+    const int n = (int)t.pts.size();
+    const double ds = t.length / n, G = 9.81;
+    // ---- line ----
+    std::vector<double> lo(n), hi(n), o(n, 0.0);
+    for (int i = 0; i < n; i++) {
+        const TrackPoint& q = t.pts[i];
+        // car half width (1.02) + margin; more where a wall is close to the edge (a tracking error there is a hit)
+        const double mL = 1.30 + (q.wallL - q.halfWidth < 2.0 ? 0.45 : 0.0), mR = 1.30 + (q.wallR - q.halfWidth < 2.0 ? 0.45 : 0.0);
+        lo[i] = -(q.halfWidth - mL + 0.4 * q.kerbL); hi[i] = q.halfWidth - mR + 0.4 * q.kerbR;
+        if (lo[i] > hi[i]) lo[i] = hi[i] = 0;
+    }
+    { // erode + smooth the bounds (+-20 m) so a line riding the edge doesn't inherit width steps as curvature
+        const int R = 10;
+        std::vector<double> l2(n), h2(n);
+        for (int i = 0; i < n; i++) {
+            double a = -1e9, b = 1e9;
+            for (int k = -R; k <= R; k++) { a = std::max(a, lo[(i + k + n) % n]); b = std::min(b, hi[(i + k + n) % n]); }
+            l2[i] = a; h2[i] = b;
+        }
+        for (int i = 0; i < n; i++) {
+            double a = 0, b = 0;
+            for (int k = -R; k <= R; k++) { a += l2[(i + k + n) % n]; b += h2[(i + k + n) % n]; }
+            lo[i] = std::max(lo[i], a / (2 * R + 1)); hi[i] = std::min(hi[i], b / (2 * R + 1));
+            if (lo[i] > hi[i]) lo[i] = hi[i] = 0.5 * (lo[i] + hi[i]);
+        }
+    }
+    auto P = [&](int i, double d = 0) { i = (i % n + n) % n; return t.pts[i].p + t.pts[i].right * (o[i] + d); };
+    // Menger curvature of three points in the ground plane (sign irrelevant here, consistent is enough)
+    auto menger = [](const V3& a, const V3& b, const V3& c) {
+        double ux = b.x - a.x, uz = b.z - a.z, vx = c.x - b.x, vz = c.z - b.z;
+        double d = std::sqrt((ux * ux + uz * uz) * (vx * vx + vz * vz) * ((c.x - a.x) * (c.x - a.x) + (c.z - a.z) * (c.z - a.z)));
+        return d > 1e-12 ? 2 * (ux * vz - uz * vx) / d : 0.0;
+    };
+    // K1999-style relaxation: move each point laterally until its curvature is the mean of its neighbours'
+    // (-> piecewise-constant curvature, i.e. the min-curvature line). Uses true geometric curvature, so
+    // there is no bias toward the inside of corners (summing raw second differences of points placed at
+    // fixed centreline stations rewards bunching them up on the inside). Coarse-to-fine strides 32..1.
+    for (int stride = 32; stride >= 1; stride /= 2) {
+        if (stride < 32) // interpolate the points this level adds from the coarser level
+            for (int i = stride; i < n; i += 2 * stride) o[i] = Clamp(0.5 * (o[i - stride] + o[(i + stride) % n]), lo[i], hi[i]);
+        const int iters = stride >= 4 ? 400 : 200;
+        for (int it = 0; it < iters; it++)
+            for (int i = 0; i < n; i += stride) {
+                V3 pp = P(i - 2 * stride), pv = P(i - stride), pc = P(i), nx = P(i + stride), nn = P(i + 2 * stride);
+                double kt = 0.5 * (menger(pp, pv, pc) + menger(pc, nx, nn));
+                double k0 = menger(pv, pc, nx), dk = (menger(pv, P(i, 0.01), nx) - k0) / 0.01;
+                if (std::fabs(dk) > 1e-9) o[i] = Clamp(o[i] + 0.9 * (kt - k0) / dk, lo[i], hi[i]);
+            }
+    }
+    line_.resize(n); lineOff_ = o;
+    for (int i = 0; i < n; i++) line_[i] = P(i);
+    // ---- curvatures along the line ----
+    std::vector<double> k(n), kv(n), grade(n);
+    const int h = 4; // +-8 m
+    for (int i = 0; i < n; i++) {
+        V3 a = line_[(i - h + n) % n], b = line_[i], c = line_[(i + h) % n];
+        double ha = std::atan2(b.x - a.x, b.z - a.z), hb = std::atan2(c.x - b.x, c.z - b.z);
+        double dl = 0.5 * (Len(V3{b.x - a.x, 0, b.z - a.z}) + Len(V3{c.x - b.x, 0, c.z - b.z}));
+        k[i] = std::remainder(hb - ha, 2 * kPi) / std::max(0.5, dl);
+        const int hv = 8; // vertical curvature over +-16 m (DEM-derived profile is smooth at that scale)
+        double y0 = t.pts[(i - hv + n) % n].p.y, y1 = t.pts[i].p.y, y2 = t.pts[(i + hv) % n].p.y;
+        kv[i] = (y2 - 2 * y1 + y0) / ((hv * ds) * (hv * ds));
+        grade[i] = (t.pts[(i + 1) % n].p.y - t.pts[(i - 1 + n) % n].p.y) / (2 * ds);
+    }
+    // ---- speed limits ----
+    // Effective friction (incl. load sensitivity) is ~0.81 x mu0 at 100 km/h and ~0.75 x mu0 at 200 km/h
+    // in physics_test; the autopilot uses ~0.69 x mu0 (~88-92 %): the margin a driver keeps so small
+    // tracking errors don't end in the wall. Scales with the tyre so tuning mu keeps the margin.
+    const double rho = car.AirDensity();
+    const double muLat = 0.69 * p.front.tyre.mu0, muLong = 0.715 * p.front.tyre.mu0, ka = 0.5 * rho * p.clA / p.mass, kd = 0.5 * rho * p.cdA / p.mass;
+    double pMax = 0; // peak engine power (W) from the torque curve, at this venue's air density
+    for (int j = 0; j < CarParams::kCurveN; j++) pMax = std::max(pMax, p.curveNm[j] * p.powerScale * car.PowerDensityFactor() * p.curveRpm[j] * 2 * kPi / 60);
+    const double pWheel = pMax * p.drivelineEff * 0.93; // shift losses, below-peak rpm between shifts
+    std::vector<double> kw(n), kvw(n); // windowed |k| (max) and vertical curvature (mean), from the raw arrays
+    for (int i = 0; i < n; i++) {
+        double kk = 0, kvv = 0;
+        for (int j = -2; j <= 2; j++) { kk = std::max(kk, std::fabs(k[(i + j + n) % n])); kvv += kv[(i + j + n) % n] / 5; }
+        kw[i] = kk; kvw[i] = kvv;
+    }
+    k = kw; kv = kvw;
+    lineK_ = k;
+    // solve the speed profile for a friction level; returns the lap time
+    auto solve = [&](double muLat, double muLong, std::vector<double>& v) {
+    v.assign(n, 88.0);
+    for (int i = 0; i < n; i++) {
+        double den = k[i] - muLat * (ka + kv[i]);
+        v[i] = den > 1e-6 ? std::min(88.0, std::sqrt(muLat * G / den)) : 88.0;
+    }
+    auto normalG = [&](int i, double vv) { return std::max(0.0, G + vv * vv * (ka + kv[i])); }; // vertical load per unit mass
+    auto longAvail = [&](int i, double vv, double mu) { // longitudinal grip left after cornering (friction ellipse)
+        double latMax = muLat * normalG(i, vv), lat = vv * vv * k[i];
+        double r = latMax > 0 ? Clamp(lat / latMax, 0.0, 1.0) : 1.0;
+        return mu * normalG(i, vv) * std::sqrt(1 - r * r);
+    };
+    for (int pass = 0; pass < 3; pass++) {
+        for (int ii = 2 * n; ii > 0; ii--) { // braking (backward), twice round the loop so it wraps
+            int i = ii % n, nx = (i + 1) % n;
+            double vv = v[nx];
+            double dec = longAvail(nx, vv, muLong) * 0.92 + kd * vv * vv + G * grade[nx];
+            v[i] = std::min(v[i], std::sqrt(std::max(0.0, vv * vv + 2 * std::max(1.0, dec) * ds)));
+        }
+        for (int ii = 1; ii <= 2 * n; ii++) { // acceleration (forward)
+            int i = ii % n, pv = (i - 1 + n) % n;
+            double vv = std::max(3.0, v[pv]);
+            double trac = longAvail(pv, vv, muLong) * 0.55; // rear-drive: ~55 % of the car's weight is on the driven axle
+            double acc = std::min(trac, pWheel / (p.mass * vv)) - kd * vv * vv - G * grade[pv] - 0.012 * G;
+            v[i] = std::min(v[i], std::sqrt(std::max(1.0, v[pv] * v[pv] + 2 * acc * ds)));
+        }
+    }
+    double T = 0; for (int i = 0; i < n; i++) T += ds / std::max(1.0, 0.5 * (v[i] + v[(i + 1) % n]));
+    return T;
+    };
+    predictedLap = solve(muLat, muLong, vProfile_);
+    std::vector<double> vFull; // the same line at the grip physics_test measures (no driver margin), for the log
+    predictedFullLap = solve(muLat / 0.9, muLong / 0.9, vFull);
+}
+
+bool Autopilot::DumpProfile(const char* path) const {
+    if (vProfile_.empty()) return false;
+    FILE* f = fopen(path, "w"); if (!f) return false;
+    fprintf(f, "# predicted lap %.2f s (at full measured grip %.2f s)\n# s,offset,absK,v_kmh,y\n", predictedLap, predictedFullLap);
+    for (size_t i = 0; i < vProfile_.size(); i++)
+        fprintf(f, "%.1f,%.2f,%.5f,%.1f,%.1f\n", track_->pts[i].s, lineOff_[i], lineK_[i], vProfile_[i] * 3.6, track_->pts[i].p.y);
+    fclose(f); return true;
+}
+
+// Autopilot (testing / lap-time validation): follows the racing line with curvature feed-forward plus a
+// preview correction of lateral/heading error, speed from the profile, automatic shifting.
+CarInput Autopilot::Drive(const Car& c, const CarInput& base) {
+    CarInput ci = base;
+    GroundHit g = track_->Query(c.pos.x, c.pos.z, c.w[0].hint);
+    double v = std::max(0.0, Dot(c.vel, c.Fwd()));
+    const CarParams& p = c.Params();
+    int n = (int)track_->pts.size();
+    double step = track_->length / n;
+    auto idx = [&](double s) { int i = (int)std::floor(s / step); return (i % n + n) % n; };
+    // ---- steering ----
+    int i0 = idx(g.s), i1 = (i0 + 1) % n;
+    V3 lp = line_[i0], ldir = Norm(V3{line_[i1].x - line_[(i0 - 1 + n) % n].x, 0, line_[i1].z - line_[(i0 - 1 + n) % n].z});
+    V3 lr{ldir.z, 0, -ldir.x};
+    double e = Dot(c.pos - lp, lr);                        // + = right of the line
+    V3 vh = Len(V3{c.vel.x, 0, c.vel.z}) > 2 ? Norm(V3{c.vel.x, 0, c.vel.z}) : Norm(V3{c.Fwd().x, 0, c.Fwd().z});
+    double psi = std::asin(Clamp(Cross(ldir, vh).y, -1.0, 1.0)); // + = heading right of the line
+    double Tp = 0.45 + 0.004 * v;                          // preview time
+    double L = std::max(4.0, v * Tp);
+    double ePred = e + L * std::sin(psi);
+    double kffSigned = 0;
+    { // signed line curvature a little ahead (steering + tyre lag)
+        int a = idx(g.s + v * 0.12 - 8), b = idx(g.s + v * 0.12), cc = idx(g.s + v * 0.12 + 8);
+        double ha = std::atan2(line_[b].x - line_[a].x, line_[b].z - line_[a].z), hb = std::atan2(line_[cc].x - line_[b].x, line_[cc].z - line_[b].z);
+        kffSigned = std::remainder(hb - ha, 2 * kPi) / 16.0;
+    }
+    double kcmd = kffSigned - 2 * ePred / (L * L);
+    // road-wheel angle: kinematic + understeer allowance that grows with lateral acceleration
+    double delta = std::atan(kcmd * p.wheelbase) * (1 + 0.00010 * v * v) / kDeg;
+    // yaw-rate feedback: if the car rotates less than the line needs (understeer near the limit), add lock
+    double rDes = v * kcmd, rAct = Dot(c.angVel, c.Up());
+    delta += Clamp(0.15 * (rDes - rAct), -0.06, 0.06) / kDeg;
+    lineErr = e;
+    ci.steer = Clamp(delta * p.steerRatio / (p.wheelRotation / 2), -1.0, 1.0);
+    // ---- speed ----
+    double vt = vProfile_[idx(g.s + v * 0.15)];
+    double vAhead = vProfile_[idx(g.s + std::max(6.0, v * 0.6))], dAhead = std::max(6.0, v * 0.6);
+    double aReq = (vAhead * vAhead - v * v) / (2 * dAhead);  // decel the profile asks for over the next ~0.6 s
+    bool off = g.surface >= SURF_GRASS && g.surface != SURF_DIRT;
+    if (off) vt = std::min(vt, 25.0);                        // off track: rejoin gently
+    double ev = vt - v;
+    double brake = 0;
+    // pedal -> decel is ~37 m/s^2 per unit pedal until the tyres saturate (ABS takes over beyond that)
+    if (aReq < -1.0 || ev < -1.0) brake = Clamp(std::max(-aReq / 30.0, 0.0) + std::max(0.0, -(ev + 1.0) * 0.20), 0.0, 1.0);
+    ci.brake = brake;
+    ci.throttle = brake > 0.02 ? 0.0 : Clamp((ev + 1.2) * 0.4, 0.0, 1.0);
+    target = vt;
+    // shifting
+    ci.shiftUp = ci.shiftDown = false;
+    if (hold_ > 0) hold_--;
+    else if (c.tel.rpm > p.shiftRpm && c.gear < CarParams::kGears && c.gear >= 1 && std::max(c.w[RL].kappa, c.w[RR].kappa) < 0.15) { ci.shiftUp = true; hold_ = 200; }
+    else if (c.gear > 1 && c.tel.rpm < 4200) { ci.shiftDown = true; hold_ = 200; }
+    else if (c.gear == 0) { ci.shiftUp = true; hold_ = 200; }
+    return ci;
+}

@@ -13,6 +13,7 @@ static const double G = 9.81;
 void Car::Init(const CarParams& p, const Track* track) {
     p_ = p; track_ = track;
     ReInit();
+    SetTyreTemps(35);
 }
 
 void Car::ReInit() {
@@ -40,7 +41,7 @@ void Car::Reset(const V3& p, double yaw) {
     vel = angVel = V3{};
     for (auto& wh : w) { wh.travel = wh.travelVel = wh.vUp = 0; wh.omega = wh.spin = wh.deflX = wh.deflY = 0; wh.absMul = 1; wh.hint = -1; }
     engineOmega = p_.idleRpm * 2 * kPi / 60;
-    gear = 1; pendingGear_ = 1; shiftTimer_ = 0; clutchRamp_ = 1; tcCut_ = 0; boost_ = 0;
+    gear = 1; pendingGear_ = 1; shiftTimer_ = 0; clutchRamp_ = 1; tcCut_ = 0; boost_ = 0; brakeP_ = 0;
     havePrev_ = false;
     // settle on the springs, brakes on
     CarInput in; in.brake = 1.0;
@@ -61,7 +62,7 @@ double Car::EngineTorque(double om, double thr) const {
         double u = (rpm - p_.curveRpm[k]) / (p_.curveRpm[k + 1] - p_.curveRpm[k]);
         full = Lerp(p_.curveNm[k], p_.curveNm[k + 1], u);
     }
-    full *= p_.powerScale * (1 - p_.turboShare + p_.turboShare * boost_);
+    full *= p_.powerScale * (1 - p_.turboShare + p_.turboShare * boost_) * PowerDensityFactor();
     double drag = p_.engineBrakeNm * Clamp(rpm / p_.limiterRpm, 0.15, 1.2) + 8;
     double t = thr * full - (1 - thr) * drag;
     if (rpm < p_.idleRpm) t += Clamp((p_.idleRpm - rpm) * 0.4, 0.0, 180.0); // idle governor
@@ -85,10 +86,44 @@ void Car::Shifts(const CarInput& in) {
     }
 }
 
+// Tyre thermals, 3 nodes per tyre (lumped, per physics tick):
+//   surface (tread skin, fast)  <- sliding friction power; -> air (convection grows with speed), -> core
+//   core (tread bulk)           <- rolling hysteresis (load x speed); <-> surface, carcass
+//   carcass (+ inflation air)   <-> core; -> rim/air. Pressure follows it (gas law from the cold set).
+// Grip: a wide, shallow window around optTemp on 0.4 surface + 0.6 core (max tempGripLoss, ~4 %), and a
+// smaller pressure term. Tuned so cold tyres (35 C) come in over 1-2 laps and a hot stint plateaus near
+// the window: progress you can feel, never a cliff.
+void Car::Thermal(double dt) {
+    const double v = std::fabs(Dot(vel, Fwd()));
+    for (auto& wh : w) {
+        const TyreParams& tp = wh.front ? p_.front.tyre : p_.rear.tyre;
+        double qFric = wh.heatAcc / dt; wh.heatAcc = 0;                      // W
+        double qHyst = wh.contact ? 0.6 * tp.rollRes * wh.fz * v : 0.0;    // W, most of the rolling loss
+        const double Cs = 1500, Cc = 9000, Ck = 7000;                       // J/K
+        const double ambient = 25;
+        double hConv = 8 + 2.4 * v;                                          // W/K tread to air
+        double kSC = 120, kCK = 45, kKA = 4 + 0.35 * v;                     // W/K
+        double dS = (0.65 * qFric - hConv * (wh.tempSurf - ambient) - kSC * (wh.tempSurf - wh.tempCore)) / Cs;
+        double dC = (0.35 * qFric + qHyst + kSC * (wh.tempSurf - wh.tempCore) - kCK * (wh.tempCore - wh.tempCarcass)) / Cc;
+        double dK = (kCK * (wh.tempCore - wh.tempCarcass) - kKA * (wh.tempCarcass - ambient)) / Ck;
+        wh.tempSurf += dt * dS; wh.tempCore += dt * dC; wh.tempCarcass += dt * dK;
+        wh.pressure = (tp.coldPressure + 1.013) * (wh.tempCarcass + 273.15) / (ambient + 273.15) - 1.013; // gauge, gas law on absolute
+        double x = (0.4 * wh.tempSurf + 0.6 * wh.tempCore - tp.optTemp) / tp.tempWindow;
+        double dp = (wh.pressure - tp.optPressure) / 0.3;
+        wh.gripT = 1 - tp.tempGripLoss * std::min(1.0, x * x) - 0.015 * std::min(1.5, dp * dp);
+    }
+}
+
+void Car::SetTyreTemps(double c) {
+    for (auto& wh : w) { wh.tempSurf = wh.tempCore = wh.tempCarcass = c; wh.heatAcc = 0; }
+    Thermal(0.001);
+}
+
 void Car::Step(const CarInput& in, double dt) {
     Shifts(in);
     const int n = 4;
     for (int i = 0; i < n; i++) Substep(in, dt / n);
+    Thermal(dt);
     // telemetry
     V3 f = Fwd(), r = Right(), u = Up();
     tel.speed = Len(vel);
@@ -122,12 +157,13 @@ void Car::Substep(const CarInput& in, double h) {
     }
 
     // ---------------- aero ----------------
-    double q = 0.5 * p_.airDensity * vFwd * vFwd;
+    const double rhoAir = AirDensity();
+    double q = 0.5 * rhoAir * vFwd * vFwd;
     double rhF = 0.5 * (w[FL].travel + w[FR].travel), rhR = 0.5 * (w[RL].travel + w[RR].travel);
     double dfF = q * p_.clA * p_.aeroBalance * Clamp(1 + p_.rideHeightSens * rhF, 0.7, 1.3);
     double dfR = q * p_.clA * (1 - p_.aeroBalance) * Clamp(1 + p_.rideHeightSens * rhR, 0.7, 1.3);
     double vMag = Len(vel);
-    V3 drag = vMag > 0.1 ? vel * (-0.5 * p_.airDensity * p_.cdA * vMag) : V3{};
+    V3 drag = vMag > 0.1 ? vel * (-0.5 * rhoAir * p_.cdA * vMag) : V3{};
     tel.downforceF = dfF; tel.downforceR = dfR; tel.drag = Len(drag);
 
     V3 F = V3{0, -sprungMass_ * G, 0} + drag;
@@ -137,8 +173,12 @@ void Car::Substep(const CarInput& in, double h) {
     addForceAt(up * -dfR, pos + rot.Rot({0, 0, p_.RearAxleZ()}));
 
     // ---------------- assists: targets ----------------
-    double absK = p_.absLevel > 0 ? p_.front.tyre.peakSlipRatio * (1.75 - 0.07 * p_.absLevel) : 1e9;
+    // target slip: level 1 lets the tyre run well past its peak (more bite, less stable), 12 holds it under
+    double absK = p_.absLevel > 0 ? p_.front.tyre.peakSlipRatio * (1.45 - 0.05 * p_.absLevel) : 1e9;
     bool absAny = false;
+    // brake line pressure: caliper fill + hose/pad compliance make pressure lag the pedal by a few tens
+    // of ms (an instant step would also hit the pitch mode like a hammer)
+    brakeP_ += (Clamp(in.brake, 0.0, 1.0) - brakeP_) * std::min(1.0, h / 0.03);
 
     // ---------------- suspension + tyres ----------------
     double rackM = 0;
@@ -181,7 +221,8 @@ void Car::Substep(const CarInput& in, double h) {
         double penRate = -Dot(vc, g.n);
         double fz = 0;
         wh.contact = pen > 0;
-        if (pen > 0) fz = std::max(0.0, tp.vertK * pen + tp.vertC * penRate);
+        // carcass stiffness follows inflation pressure (cold tyres are a touch softer)
+        if (pen > 0) fz = std::max(0.0, tp.vertK * (0.75 + 0.25 * wh.pressure / tp.optPressure) * pen + tp.vertC * penRate);
         wh.fz = fz;
 
         // tyre frame on the ground plane
@@ -210,7 +251,7 @@ void Car::Substep(const CarInput& in, double h) {
         V3 og = Norm(ow - g.n * Dot(g.n, ow));
         wh.camberG = std::asin(Clamp(Dot(uw, og), -1.0, 1.0)) / kDeg;
 
-        TyreOut to = tm.Eval(fz, kappa, tanA, wh.camberG, sp.grip);
+        TyreOut to = tm.Eval(fz, kappa, tanA, wh.camberG, sp.grip, wh.gripT);
         double fx = to.fx, fy = to.fy;
         // low-speed damping so the car sits still without buzzing
         double lowW = 1 - Smoothstep(0.5, 3.0, std::fabs(vx));
@@ -225,6 +266,7 @@ void Car::Substep(const CarInput& in, double h) {
         if (fh > fmax && fh > 0) { fx *= fmax / fh; fy *= fmax / fh; }
         wh.fx = fx; wh.fy = fy; wh.mz = to.mz; wh.rho = to.rho; wh.mu = to.mu;
         wh.slipSpeed = std::sqrt(sx * sx + vy * vy);
+        wh.heatAcc += h * (std::fabs(fx * sx) + std::fabs(fy * vy)); // sliding friction power -> tread
         wh.roadTq = -fx * Re;
 
         // forces into body / wheel DOF
@@ -232,11 +274,16 @@ void Car::Substep(const CarInput& in, double h) {
         double alongUp = Dot(ftyre, up);
         V3 rcPoint = pos + rot.Rot({wh.hp.x, a.rollCentre - p_.cogHeight, wh.hp.z});
         addForceAt(ftyre - up * alongUp, rcPoint);
-        addForceAt(up * fs, hpW);
+        // anti-dive / anti-lift / anti-squat: the inclined side-view links turn part of the longitudinal
+        // force into a vertical force between body and wheel, so the springs (and the pitch mode) see
+        // less of the load transfer; the tyres still get all of it. Braking: front pushed up, rear pulled
+        // down; driving: rear pushed up.
+        double fAnti = a.antiTan * (wh.front ? -fx : fx);
+        addForceAt(up * (fs + fAnti), hpW);
         T += g.n * to.mz;
         // unsprung vertical dynamics (absolute velocity along body up)
         double mu_ = a.unsprungMass;
-        wh.vUp += h * (alongUp - fs - mu_ * G * up.y) / mu_;
+        wh.vUp += h * (alongUp - fs - fAnti - mu_ * G * up.y) / mu_;
         double zvNew = wh.vUp - Dot(vBodyPt, up);
         wh.travel += h * zvNew;
 
@@ -247,13 +294,22 @@ void Car::Substep(const CarInput& in, double h) {
 
         // brakes + ABS
         double bias = wh.front ? p_.brakeBias : 1 - p_.brakeBias;
-        double pedal = Clamp(in.brake, 0.0, 1.0);
+        double pedal = brakeP_;
         double bt = pedal * a.brakeMaxTorque * bias * 2.0;   // bias is per axle; x2 because max is "per wheel at 50%"
+        // ABS: Bosch-style slip controller per wheel with build / hold / dump phases. Outside a hold band
+        // around the target slip, pressure is dumped or re-applied at a rate proportional to the slip error
+        // plus its rate of change (wheel deceleration - the classic ABS trigger); inside it, pressure is
+        // held. Holding matters: a controller that chases every load change while the car pitches feeds
+        // the pitch mode (deceleration swung 2.0-2.6 g at 3 Hz); old bang-bang dump/re-apply cycles
+        // swung 1.6-2.5 g.
         if (p_.absLevel > 0 && pedal > 0.05 && vFwd > 3) {
-            if (kappa < -absK) { wh.absMul -= h * 25; absAny = true; }
-            else wh.absMul += h * 10;
-            wh.absMul = Clamp(wh.absMul, 0.15, 1.0);
+            double e = (-kappa - absK) / absK, de = (-kappa - wh.absPrevSlip) / (h * absK);
+            double x = 0.05 * de + (e > 0.10 ? e - 0.10 : (e < -0.30 ? e + 0.30 : 0.0));
+            double rate = -40.0 * x;
+            wh.absMul = Clamp(wh.absMul + h * Clamp(rate, -150.0, 40.0), 0.05, 1.0);
+            if (wh.absMul < 0.98) absAny = true;
         } else wh.absMul = 1;
+        wh.absPrevSlip = -kappa;
         wh.brakeTq = bt * wh.absMul;
     }
     tel.absActive = absAny;
@@ -265,10 +321,13 @@ void Car::Substep(const CarInput& in, double h) {
     double thr = Clamp(in.throttle, 0.0, 1.0);
     boost_ += (thr * Clamp((rpm - 2000) / 2500, 0.0, 1.0) - boost_) * std::min(1.0, h / p_.turboLag);
     // traction control: rear slip above target cuts torque
+    // Like a motorsport TC map, the slip target shrinks with lateral acceleration: mid-corner the rear
+    // tyre's grip is mostly in use sideways, so the same wheel slip would put it past the combined peak.
     if (p_.tcLevel > 0 && gear > 0) {
-        double kt = p_.rear.tyre.peakSlipRatio * (1.6 - 0.07 * p_.tcLevel);
+        double latA = std::fabs(tel.latG);
+        double kt = p_.rear.tyre.peakSlipRatio * (1.6 - 0.07 * p_.tcLevel) * (1 - 0.45 * Clamp(latA / 1.5, 0.0, 1.0));
         double rs = std::max(w[RL].kappa, w[RR].kappa);
-        double want = vFwd > 1.5 ? Clamp((rs - kt) / (kt * 0.8), 0.0, 0.85) : 0.0;
+        double want = vFwd > 1.5 ? Clamp((rs - kt) / (kt * 0.6), 0.0, 0.85) : 0.0;
         tcCut_ += (want - tcCut_) * std::min(1.0, h / (want > tcCut_ ? 0.008 : 0.06));
     } else tcCut_ = 0;
     tel.tcCut = tcCut_; tel.tcActive = tcCut_ > 0.03;
@@ -288,12 +347,17 @@ void Car::Substep(const CarInput& in, double h) {
             double target = std::fabs(0.5 * (w[RL].omega + w[RR].omega) * ratioOf(pendingGear_));
             thrEff = Clamp((target - engineOmega) * 0.02, 0.0, 1.0); // auto-blip
         }
-        if (shiftTimer_ <= 0) { gear = pendingGear_; clutchRamp_ = 0; }
+        if (shiftTimer_ <= 0) { gear = pendingGear_; clutchRamp_ = 0; tel.gearChanges++; }
     }
+    tel.shifting = shiftTimer_ > 0; tel.shiftingUp = shiftIsUp_;
+    tel.thrEff = thrEff; tel.boost = boost_;
     clutchRamp_ = std::min(1.0, clutchRamp_ + h / 0.03);
     clutchCap *= clutchRamp_;
-    // auto anti-stall: clutch slips near idle (lets you launch and stop without a clutch pedal)
-    double autoC = Smoothstep(p_.idleRpm * 1.05, p_.idleRpm * 1.9, rpm);
+    // auto anti-stall: clutch slips near idle (lets you launch and stop without a clutch pedal). The bite
+    // point rises with throttle like a driver's launch (revs held near ~2800 while the clutch slips, so
+    // the turbos start spooling); at part throttle it engages low and gently.
+    double bite = p_.idleRpm * 1.05 + thr * 700;
+    double autoC = Smoothstep(bite, bite + p_.idleRpm * 0.85, rpm);
     clutchCap *= autoC;
     double Te = EngineTorque(engineOmega, thrEff);
     tel.engineTorque = Te;

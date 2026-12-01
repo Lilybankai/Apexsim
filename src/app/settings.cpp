@@ -20,6 +20,11 @@ static void BindAll(Ini& ini, AppSettings& a, bool load) {
     ini.Bind(s, "fullscreen", d.fullscreen, load);
     ini.Bind(s, "seatX", d.seatX, load); ini.Bind(s, "seatY", d.seatY, load); ini.Bind(s, "seatZ", d.seatZ, load);
     ini.Bind(s, "headMotion", d.headMotion, load); ini.Bind(s, "exposure", d.exposure, load);
+    ini.Bind(s, "camShake", d.camShake, load);
+
+    auto& au = a.audio; s = "audio";
+    ini.Bind(s, "master", au.master, load); ini.Bind(s, "engine", au.engine, load);
+    ini.Bind(s, "tyres", au.tyres, load); ini.Bind(s, "ambient", au.ambient, load); ini.Bind(s, "enabled", au.enabled, load);
 
     auto& c = a.ctl; s = "controls";
     ini.Bind(s, "wheelBaseRotation", c.wheelBaseRotation, load); ini.Bind(s, "pedalDeadzone", c.pedalDeadzone, load);

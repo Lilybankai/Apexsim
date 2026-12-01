@@ -7,10 +7,10 @@
 struct TyreParams {
     double radius = 0.34;          // m (unloaded)
     double width = 0.30;           // m
-    double mu0 = 1.72;             // peak friction coefficient at reference load
+    double mu0 = 1.76;             // peak friction coefficient at reference load
     double fz0 = 3500;             // N reference load
-    double loadSens = 0.13;        // mu drop per unit of (Fz/Fz0 - 1)
-    double muXScale = 1.04;        // longitudinal peak vs lateral
+    double loadSens = 0.17;        // mu drop per unit of (Fz/Fz0 - 1): slicks lose ~15 % from 3.5 to 6.5 kN
+    double muXScale = 1.00;        // longitudinal peak vs lateral (GT3 braking ~= cornering g at speed)
     double peakSlipAngleDeg = 7.0; // lateral peak
     double peakSlipRatio = 0.09;   // longitudinal peak
     double shapeC = 1.45;          // Magic-Formula C (sets sliding friction ~= sin(C*pi/2) of peak)
@@ -20,23 +20,31 @@ struct TyreParams {
     double vertK = 320000;         // N/m, carcass vertical stiffness
     double vertC = 1500;           // Ns/m
     double rollRes = 0.012;        // rolling resistance coefficient
-    double pneuTrail = 0.030;      // m, pneumatic trail at zero slip
+    double pneuTrail = 0.020;      // m, pneumatic trail at zero slip (vs 0.04 mechanical: rim goes ~20 % light at the limit)
     double inertia = 1.25;         // kg m^2 (wheel + tyre + disc + hub)
     double optTemp = 85;           // deg C, centre of the grip window
+    double tempWindow = 35;        // deg C either side of optTemp until the (small) full grip loss
+    double tempGripLoss = 0.04;    // grip lost at/beyond the edge of the window (mild on purpose)
+    double coldPressure = 1.40;    // bar, set cold (ambient); ~1.9 bar hot
+    double optPressure = 1.90;     // bar hot target; +-0.3 bar costs ~1.5 %
 };
 
 struct AxleParams {
     double track = 1.70;          // m (contact patch centres)
     double unsprungMass = 45;     // kg per corner
     double springRate = 180000;   // N/m wheel rate
-    double bumpSlow = 5200, bumpFast = 2200;       // Ns/m below / above knee
-    double reboundSlow = 8800, reboundFast = 3800; // Ns/m
-    double damperKnee = 0.08;     // m/s
+    // GT3 dampers hold the aero platform: low-speed ~0.5 (bump) / ~0.8 (rebound) of critical per corner,
+    // high-speed slopes ~0.25 / 0.45 (soft enough in bump to ride kerbs). Softer values let the car
+    // pogo in pitch under ABS braking (load swinging +-15 % at 3 Hz).
+    double bumpSlow = 7000, bumpFast = 3500;        // Ns/m below / above knee
+    double reboundSlow = 12000, reboundFast = 6500; // Ns/m
+    double damperKnee = 0.10;     // m/s
     double arbRate = 120000;      // N/m (wheel-rate equivalent, applied to travel difference)
     double bumpStopGap = 0.035;   // m of bump travel before bump stop
     double bumpStopRate = 900000; // N/m (progressive)
     double droopTravel = 0.08;    // m of rebound travel available
     double rollCentre = 0.05;     // m above ground
+    double antiTan = 0.055;       // side-view link angle (tan): front ~25 % anti-dive, rear ~35 % anti-squat
     double staticCamberDeg = -3.5;
     double camberGainDegPerM = -25; // camber change per m of bump travel
     double toeDeg = 0.0;          // + = toe-in
@@ -54,16 +62,18 @@ struct CarParams {
     double inertiaPitch = 2100, inertiaYaw = 2300, inertiaRoll = 520; // kg m^2
     AxleParams front, rear;
     // ---- aero ----
-    double clA = 3.2;             // downforce coefficient * area (m^2)
+    // GT3 aero: L/D ~3.2 with cdA 1.12 -> ~680 kg downforce at 200 km/h (sea level), ~620 kg at
+    // Bathurst's 1.10 kg/m^3. 3.2 was the low end of the class.
+    double clA = 3.6;             // downforce coefficient * area (m^2)
     double aeroBalance = 0.44;    // fraction of downforce on front axle
     double cdA = 1.12;            // drag coefficient * area (m^2)
-    double airDensity = 1.20;     // kg/m^3 (Bathurst is ~700-860 m ASL, ~1.1; keep 1.2 for test track)
+    double airDensity = 1.20;     // kg/m^3 sea-level default; a track overrides it (track.ini air_density)
     double rideHeightSens = 4.0;  // downforce gain per m of lower ride height (relative)
     // ---- steering ----
     double steerRatio = 11.0;     // steering wheel deg per road-wheel deg
     double wheelRotation = 400;   // lock-to-lock steering wheel rotation (deg)
     double casterDeg = 7.0;
-    double mechTrail = 0.035;     // m (from caster)
+    double mechTrail = 0.040;     // m (from caster)
     double scrubRadius = 0.010;   // m
     double kpiJacking = 0.020;    // m/rad: self-centering from KPI/caster with load
     double powerAssist = 0.65;    // fraction of rack torque removed by power steering
@@ -73,6 +83,7 @@ struct CarParams {
     double engineInertia = 0.16;  // kg m^2 (crank + flywheel + clutch)
     double turboLag = 0.12;       // s
     double turboShare = 0.30;     // fraction of torque that depends on boost
+    double turboAltitudeComp = 0.8; // fraction of the air-density loss the turbos make up (0 = NA engine)
     double engineBrakeNm = 70;    // Nm at limiter, closed throttle
     double powerScale = 1.0;      // BoP knob
     // torque curve: rpm -> Nm (full throttle)
@@ -100,8 +111,8 @@ struct CarParams {
     CarParams() {
         // rear axle differs from the front defaults
         rear.track = 1.66; rear.unsprungMass = 50; rear.springRate = 170000;
-        rear.bumpSlow = 5600; rear.bumpFast = 2400; rear.reboundSlow = 9400; rear.reboundFast = 4000;
-        rear.arbRate = 60000; rear.rollCentre = 0.10; rear.staticCamberDeg = -2.8; rear.camberGainDegPerM = -20;
+        rear.bumpSlow = 7200; rear.bumpFast = 3600; rear.reboundSlow = 12500; rear.reboundFast = 6800;
+        rear.arbRate = 60000; rear.rollCentre = 0.10; rear.antiTan = 0.050; rear.staticCamberDeg = -2.8; rear.camberGainDegPerM = -20;
         rear.toeDeg = 0.20; rear.brakeMaxTorque = 4500;
         rear.tyre.radius = 0.355; rear.tyre.width = 0.31; rear.tyre.inertia = 1.4;
         front.toeDeg = -0.05;

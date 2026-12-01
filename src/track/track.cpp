@@ -159,8 +159,12 @@ double Track::SurfaceH(int seg, double x, double z, int* surf, double* blend) co
     if (at > edge) s = t > 0 ? (u < 0.5 ? A.surfR : B.surfR) : (u < 0.5 ? A.surfL : B.surfL);
     else if (at > hw) {
         s = SURF_KERB;
-        double k = (at - hw) / std::max(0.05, kerbW); // raised kerb profile: up to 25 mm, ramped
-        roadH += 0.025 * std::sin(Clamp(k, 0.0, 1.0) * kPi * 0.5 + 0.3);
+        double k = (at - hw) / std::max(0.05, kerbW); // raised kerb profile: crown kerbH, ramped up from the road
+        roadH += Lerp(A.kerbH, B.kerbH, u) * std::sin(Clamp(k, 0.0, 1.0) * kPi * 0.5 + 0.3);
+        // rounded transverse rumble ridges (cosine, so a tyre rolls over them: rhythm, not kicks),
+        // faded in over the first 15 cm so the kerb edge itself has no step
+        double sAl = A.s + u * Len(B.p - A.p);
+        roadH += kKerbRidgeHeight * 0.5 * (1 - std::cos(2 * kPi * sAl / kKerbRidgePitch)) * Smoothstep(0.0, 0.15, at - hw);
     }
     double b = Smoothstep(edge, edge + 6.0, at);
     if (surf) *surf = s;

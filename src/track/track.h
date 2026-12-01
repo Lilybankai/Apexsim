@@ -14,6 +14,10 @@ struct SurfaceProps {
     double bumpScale;  // m, wavelength of surface noise
 };
 const SurfaceProps& GetSurface(int s);
+// Kerbs carry transverse rumble ridges (rounded, so a tyre rolls over them rather than being kicked):
+// this pitch sets the kerb rumble rhythm heard and felt (speed / pitch Hz).
+constexpr double kKerbRidgePitch = 0.5;   // m
+constexpr double kKerbRidgeHeight = 0.006; // m
 // Smooth 2D value noise, roughly -1..1, feature size = scale (m). Two octaves.
 double RoadNoise(double x, double z, double scale);
 
@@ -34,6 +38,7 @@ struct TrackPoint {
     V3 fwd, right;      // unit tangent / right vector (horizontal)
     int surfL = SURF_GRASS, surfR = SURF_GRASS; // surface beyond the kerb on each side
     double wallL = 99, wallR = 99;               // distance centreline -> nearest wall (m, 99 = none)
+    double kerbH = 0.025;                        // kerb crown height (m): ~0.025 flat kerb, 0.06-0.1 sausage
 };
 
 // Vertical concrete wall: 2D segment, height above local ground, optional debris fence on top.
@@ -51,6 +56,7 @@ public:
     double length = 0;
     double groundY = 0;           // terrain height when there is no heightfield (flat test track)
     double elevBaseAsl = 0;       // y = 0 corresponds to this altitude (m ASL), for display
+    double airDensity = 0;        // kg/m^3 at this venue (track.ini air_density; 0 = the car's default)
     V3 startPos; double startYaw = 0, startS = 0; // grid pose
     bool hasPits = false; V3 pitA, pitB;          // pit building footprint line (far side of the pit lane)
 

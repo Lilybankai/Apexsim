@@ -9,6 +9,7 @@
 #include "../sim/sim.h"
 #include "../core/ini.h"
 #include "ui.h"
+#include "../audio/audio.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
@@ -167,7 +168,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     CarParams cp; cp.Load(DataDir() + "cars\\bmw_m4_gt3\\car.ini");
     Scene scene; scene.Build(gR, track, cp);
 
-    Sim sim; sim.Start(hwnd, &track, cp, settings);
+    // audio: never fatal (no device = silent). Test runs play quietly on the speakers.
+    if (test) settings.audio.master = std::min(settings.audio.master, 0.2);
+    static Audio audio; audio.Init(); audio.SetSettings(settings.audio);
+    Sim sim; sim.SetAudio(&audio); sim.Start(hwnd, &track, cp, settings);
     if (autodrive) sim.SetAutodrive(true);
     // Screenshots: by time on the test circuit; on a real track at named places on the first lap, then
     // the run continues until the second (flying) lap is complete.
@@ -182,7 +186,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     if (tlog) fprintf(tlog, "track=%s length=%.0f walls=%d terrain=%dx%d\n", track.name.c_str(), track.length, (int)track.walls.size(), track.hfNx, track.hfNz);
 
     SimStatus lastSt;
-    UiContext ui; ui.sim = &sim; ui.settings = &settings; ui.carParams = &cp;
+    UiContext ui; ui.sim = &sim; ui.settings = &settings; ui.carParams = &cp; ui.audioRunning = audio.Running();
     double lastT = QpcSeconds(), fpsAcc = 0; int fpsN = 0;
     bool prevF1 = false, prevF5 = false, prevP = false, prevF11 = false, prevEsc = false;
 
@@ -219,10 +223,21 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         V3 eyeL{cp.eyeX + d.seatX / 100, cp.eyeY + d.seatY / 100, cp.eyeZ + d.seatZ / 100};
         V3 hm = rs.accelLocal * (-0.0016 * d.headMotion);
         hm = V3{Clamp(hm.x, -0.04, 0.04), Clamp(hm.y * 0.5, -0.02, 0.02), Clamp(hm.z, -0.04, 0.04)};
+        // high-frequency camera vibration: road / kerb texture (high-passed suspension velocity from the
+        // sim), a speed-scaled floor (tyre roar, aero buffeting) and a little engine buzz. Tiny rotations:
+        // on screen they read as speed and surface, especially on triples. 0 = off.
+        Quat headRot = rs.rot;
+        if (d.camShake > 0) {
+            auto n = [&](double s) { return 0.5 * std::sin(2 * kPi * 17.3 * now + s) + 0.3 * std::sin(2 * kPi * 23.9 * now + 2.1 * s) + 0.2 * std::sin(2 * kPi * 31.7 * now + 3.7 * s); };
+            double road = Clamp(rs.vibRoad / 0.08, 0.0, 2.0), spd = Clamp(rs.speed / 80, 0.0, 1.2);
+            double ampDeg = d.camShake * (0.05 * road + 0.010 * spd + 0.006 * rs.throttle * rs.rpm / 7400);
+            hm.y += d.camShake * 0.0012 * road * n(4.2);
+            headRot = rs.rot * Quat::AxisAngle({1, 0, 0}, ampDeg * kDeg * n(0.0)) * Quat::AxisAngle({0, 0, 1}, 0.6 * ampDeg * kDeg * n(1.3));
+        }
         V3 eyeW = rs.pos + rs.rot.Rot(eyeL + hm);
         FrameParams fp;
         bool triple; double hf, vf, sa;
-        fp.views = MakeViews(d, gR.Width(), gR.Height(), rs.rot, eyeW, triple, hf, vf, sa);
+        fp.views = MakeViews(d, gR.Width(), gR.Height(), headRot, eyeW, triple, hf, vf, sa);
         fp.exposure = d.exposure; fp.time = now;
         fp.sunDir = Norm(V3{0.45, 0.62, 0.55});
         ui.triple = triple; ui.hfovDeg = hf; ui.vfovDeg = vf; ui.sideAngleDeg = sa;
@@ -237,7 +252,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         UiDrawHud(ui, st);
         ui.settingsChanged = false;
         UiDrawPanels(ui, st);
-        if (ui.settingsChanged) sim.SetSettings(settings);
+        if (ui.settingsChanged) { sim.SetSettings(settings); audio.SetSettings(settings.audio); }
         if (ui.reloadShaders) { ui.reloadShaders = false; ui.renderError = gR.ReloadShaders() ? "" : gR.LastError(); }
         ImGui::Render();
         gR.BindBackBuffer();
@@ -279,8 +294,9 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
 
     settings = sim.GetSettings();
     sim.Stop();
+    audio.Shutdown();
     if (!test) settings.Save();
-    if (tlog) { fprintf(tlog, "final: laps=%d last=%.3f best=%.3f wallHits=%d resets=%d predicted=%.2f\n", lastSt.laps, lastSt.lastLap, lastSt.bestLap, lastSt.tel.wallHits, lastSt.resets, lastSt.predictedLap); fclose(tlog); }
+    if (tlog) { fprintf(tlog, "final: laps=%d last=%.3f best=%.3f wallHits=%d resets=%d predicted=%.2f predictedFullGrip=%.2f audio=%d\n", lastSt.laps, lastSt.lastLap, lastSt.bestLap, lastSt.tel.wallHits, lastSt.resets, lastSt.predictedLap, lastSt.predictedFullLap, (int)ui.audioRunning); fclose(tlog); }
     ImGui_ImplDX11_Shutdown(); ImGui_ImplWin32_Shutdown(); ImGui::DestroyContext();
     gR.Shutdown();
     DestroyWindow(hwnd);

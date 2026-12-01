@@ -9,6 +9,7 @@ struct UiContext {
     double fps = 0, frameMs = 0;
     double hfovDeg = 0, vfovDeg = 0, sideAngleDeg = 0;
     bool triple = false;
+    bool audioRunning = false;          // an audio device is open
     bool showPanels = false;
     bool settingsChanged = false;       // UI edited settings this frame
     bool reloadShaders = false;

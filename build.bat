@@ -1,7 +1,7 @@
 @echo off
 setlocal
 rem ---- Build APEXSIM with MSVC (Visual Studio 2022 Build Tools) ----
-rem   build.bat          -> build\APEXSIM.exe + build\physics_test.exe
+rem   build.bat          -> build\APEXSIM.exe + build\physics_test.exe + build\audio_test.exe
 rem   build.bat debug    -> unoptimised with debug info
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 if not exist build mkdir build
@@ -16,14 +16,17 @@ set "LOPT=/LTCG"
 if /i "%1"=="debug" ( set "OPT=/Od /Zi" & set "LOPT=/DEBUG" )
 set "CF=/nologo /std:c++20 %OPT% /EHsc /W3 /MT /MP /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /Ithird_party\imgui"
 
-set CORE=src\core\ini.cpp src\physics\car_params.cpp src\physics\tyre.cpp src\physics\car.cpp src\track\track.cpp src\track\track_load.cpp
+set CORE=src\core\ini.cpp src\physics\car_params.cpp src\physics\tyre.cpp src\physics\car.cpp src\track\track.cpp src\track\track_load.cpp src\sim\autopilot.cpp
 
 rem ---- physics test (headless) ----
-cl %CF% tools\physics_test.cpp %CORE% /Fo:build\obj\ /Fe:build\physics_test.exe /link %LOPT% || goto :fail
+cl %CF% tools\physics_test.cpp %CORE% src\ffb\ffb.cpp /Fo:build\obj\ /Fe:build\physics_test.exe /link %LOPT% || goto :fail
+
+rem ---- audio test (headless, offline render + analysis) ----
+cl %CF% tools\audio_test.cpp src\audio\audio.cpp src\audio\miniaudio_impl.cpp %CORE% /Fo:build\obj\ /Fe:build\audio_test.exe /link %LOPT% ole32.lib winmm.lib user32.lib || goto :fail
 
 rem ---- game ----
 set IMGUI=third_party\imgui\imgui.cpp third_party\imgui\imgui_draw.cpp third_party\imgui\imgui_tables.cpp third_party\imgui\imgui_widgets.cpp third_party\imgui\imgui_impl_win32.cpp third_party\imgui\imgui_impl_dx11.cpp
-set APP=src\app\main.cpp src\app\settings.cpp src\app\ui.cpp src\platform\input.cpp src\ffb\ffb.cpp src\sim\sim.cpp src\render\renderer.cpp src\render\mesh.cpp src\render\scene.cpp
+set APP=src\app\main.cpp src\app\settings.cpp src\app\ui.cpp src\platform\input.cpp src\ffb\ffb.cpp src\sim\sim.cpp src\render\renderer.cpp src\render\mesh.cpp src\render\scene.cpp src\audio\audio.cpp src\audio\miniaudio_impl.cpp
 if exist src\app\main.cpp (
   cl %CF% %APP% %CORE% %IMGUI% /Fo:build\obj\ /Fe:build\APEXSIM.exe /link %LOPT% /SUBSYSTEM:WINDOWS user32.lib gdi32.lib d3d11.lib dxgi.lib d3dcompiler.lib dinput8.lib dxguid.lib xinput.lib winmm.lib ole32.lib || goto :fail
 )

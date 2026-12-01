@@ -2,7 +2,7 @@
 //   track.csv   x,y,z,halfWidth,bank,kerbL,kerbR,surfL,surfR,wallL,wallR per ~2 m, from the finish line
 //   walls.csv   x0,z0,x1,z1,height,fenceHeight
 //   terrain.bin "APXT" nx nz x0 z0 cell yBaseAsl + nx*nz floats (row-major z, x)
-//   track.ini   [track] name, start_s, elev_base_asl   [pits] x0,z0,x1,z1
+//   track.ini   [track] name, start_s, elev_base_asl, air_density   [pits] x0,z0,x1,z1
 #include "track.h"
 #include "../core/ini.h"
 #include <cstdio>
@@ -56,6 +56,7 @@ bool LoadTrack(const std::string& dir, Track& tr, std::string& err) {
         fclose(f);
     }
     tr.elevBaseAsl = ini.Get("track", "elev_base_asl", 0);
+    tr.airDensity = ini.Get("track", "air_density", 0);
     tr.Finalize();
     // ground level for anything that still asks for a single height (e.g. the far horizon)
     double lo = 1e9; for (float h : tr.hf) lo = std::min(lo, (double)h);

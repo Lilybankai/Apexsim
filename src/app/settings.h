@@ -1,6 +1,7 @@
 #pragma once
 #include "../platform/input.h"
 #include "../ffb/ffb.h"
+#include "../audio/audio.h"
 
 struct DisplaySettings {
     int mode = 0;               // 0 auto (triple if aspect >= 4), 1 single, 2 triple
@@ -14,6 +15,7 @@ struct DisplaySettings {
     bool fullscreen = true;
     double seatX = 0, seatY = 0, seatZ = 0; // cm offsets of the eye point
     double headMotion = 0.5;    // G-driven head movement (0 off)
+    double camShake = 0.5;      // high-frequency camera vibration from road/kerbs/engine (0 off, 1 = strong)
     double exposure = 1.0;
 };
 
@@ -21,6 +23,7 @@ struct AppSettings {
     DisplaySettings disp;
     ControlsConfig ctl;
     FfbSettings ffb;
+    AudioSettings audio;
     int absLevel = 4, tcLevel = 4;
     double brakeBias = 0.57;
     void Load();

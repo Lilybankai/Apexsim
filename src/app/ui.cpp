@@ -203,9 +203,22 @@ void UiDrawPanels(UiContext& c, const SimStatus& st) {
             ch |= SliderD("Seat up/down (cm)", d.seatY, -15, 15, "%.1f");
             ch |= SliderD("Seat fore/aft (cm)", d.seatZ, -20, 20, "%.1f");
             ch |= SliderD("Head motion", d.headMotion, 0, 1.5, "%.2f");
+            ch |= SliderD("Camera vibration (road, kerbs, engine)", d.camShake, 0, 2, "%.2f");
             ch |= SliderD("Exposure", d.exposure, 0.3, 2.5, "%.2f");
             ch |= ImGui::Checkbox("V-sync", &d.vsync);
             ImGui::TextDisabled("MSAA %dx (restart to change). F11 toggles fullscreen.", d.msaa);
+            ImGui::EndTabItem();
+        }
+        // ---------------- Audio ----------------
+        if (ImGui::BeginTabItem("Audio")) {
+            AudioSettings& a = s.audio;
+            ImGui::Text("Output: %s", c.audioRunning ? "default playback device" : "no audio device (silent)");
+            ch |= ImGui::Checkbox("Sound enabled", &a.enabled);
+            ch |= SliderD("Master", a.master, 0, 1.5, "%.2f");
+            ch |= SliderD("Engine", a.engine, 0, 1.5, "%.2f");
+            ch |= SliderD("Tyres (the limit cue)", a.tyres, 0, 1.5, "%.2f");
+            ch |= SliderD("Ambient (road, wind, gearbox, impacts)", a.ambient, 0, 1.5, "%.2f");
+            ImGui::TextDisabled("Tyres: hiss -> scrub -> squeal as the slip approaches and passes the peak grip.");
             ImGui::EndTabItem();
         }
         // ---------------- Car ----------------
@@ -258,6 +271,8 @@ void UiDrawPanels(UiContext& c, const SimStatus& st) {
                 };
                 row("Load N", st.fz, "%.0f"); row("Slip angle", st.slipAngle, "%.2f"); row("Slip ratio", st.slipRatio, "%.3f");
                 row("Grip use (rho)", st.rho, "%.2f"); row("Travel mm", st.travelMm, "%.1f"); row("Camber", st.camber, "%.2f");
+                row("Tread C", st.tempSurf, "%.0f"); row("Core C", st.tempCore, "%.0f"); row("Pressure bar", st.pressure, "%.2f");
+                row("Temp grip", st.gripT, "%.3f");
                 ImGui::EndTable();
             }
             ImGui::EndTabItem();

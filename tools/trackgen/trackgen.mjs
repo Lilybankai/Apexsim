@@ -292,6 +292,8 @@ name=Mount Panorama Circuit
 length=${fr.len.toFixed(1)}
 start_s=${START_AHEAD}
 elev_base_asl=${Y0}
+; air density (kg/m^3): 690-860 m ASL on a ~25 C February (12 Hour) day ~= 1.10. Aero and engine use it.
+air_density=1.10
 origin_lat=${lat0.toFixed(7)}
 origin_lon=${lon0.toFixed(7)}
 [pits]

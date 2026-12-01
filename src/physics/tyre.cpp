@@ -51,7 +51,7 @@ TyreOut TyreModel::Eval(double fz, double kappa, double tanAlpha, double camberD
     o.fy += 0.0; // folded into the camber window for now (GT3 slicks: small effect)
 
     // Pneumatic trail: full at zero slip, gone at the peak, slightly negative beyond it.
-    double tp = p_.pneuTrail * Clamp(1.0 - rho * rho, -0.25, 1.0);
+    double tp = p_.pneuTrail * Clamp(1.0 - rho * rho, -0.10, 1.0);
     o.trail = tp;
     o.mz = -o.fy * tp;
     return o;

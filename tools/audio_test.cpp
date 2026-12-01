@@ -1,0 +1,855 @@
+// Offline audio validation: drives the real car physics headless (1 kHz, infinite flat asphalt plane),
+// fills AudioFrame each tick and renders the procedural synth (48 samples / tick) with no device.
+// Writes build\audio_test.wav and prints numeric checks (levels, clipping, engine orders, tyre
+// progression, front/rear, ABS rate, performance).
+// Usage: audio_test.exe [-device] [-wav path]
+//   -device: opens the real playback device at master volume 0 for ~0.5 s (silent) to prove Init /
+//            Push / Shutdown don't crash, then exits.
+#include <cstdio>
+#include <cmath>
+#include <cstring>
+#include <vector>
+#include <string>
+#include <complex>
+#include <chrono>
+#include <thread>
+#include <functional>
+#include <algorithm>
+#include <filesystem>
+#include "../src/audio/audio_frame.h"
+#include "../src/sim/autopilot.h"
+#include "../src/core/ini.h"
+
+static const int FS = 48000, SPT = 48;   // samples per 1 ms physics tick
+static const double DT = 0.001;
+
+// ---------------- analysis helpers ----------------
+static void FFT(std::vector<std::complex<double>>& a) {
+    const size_t n = a.size();
+    for (size_t i = 1, j = 0; i < n; i++) {
+        size_t bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) std::swap(a[i], a[j]);
+    }
+    for (size_t len = 2; len <= n; len <<= 1) {
+        double ang = -2 * kPi / (double)len;
+        std::complex<double> wl(std::cos(ang), std::sin(ang));
+        for (size_t i = 0; i < n; i += len) {
+            std::complex<double> w(1);
+            for (size_t k = 0; k < len / 2; k++) {
+                auto u = a[i + k], v = a[i + k + len / 2] * w;
+                a[i + k] = u + v; a[i + k + len / 2] = u - v; w *= wl;
+            }
+        }
+    }
+}
+struct Spec { std::vector<double> p; double df = 1; };   // power spectrum
+// Hann-windowed power spectrum of `n` (power of 2) mono samples (L+R)/2 from interleaved pcm.
+static Spec Spectrum(const std::vector<float>& pcm, size_t frame0, int n, int rate = FS, int stride = 2) {
+    std::vector<std::complex<double>> a(n);
+    for (int i = 0; i < n; i++) {
+        size_t k = (frame0 + i) * stride;
+        double x = stride == 2 ? 0.5 * (pcm[k] + pcm[k + 1]) : pcm[k];
+        a[i] = x * (0.5 - 0.5 * std::cos(2 * kPi * i / (n - 1)));
+    }
+    FFT(a);
+    Spec s; s.df = (double)rate / n; s.p.resize(n / 2);
+    for (int i = 0; i < n / 2; i++) s.p[i] = std::norm(a[i]);
+    return s;
+}
+static double PeakHz(const Spec& s, double lo, double hi, double* db = nullptr) {
+    size_t a = std::max<size_t>(1, (size_t)(lo / s.df)), b = std::min(s.p.size() - 2, (size_t)(hi / s.df));
+    size_t best = a;
+    for (size_t i = a; i <= b; i++) if (s.p[i] > s.p[best]) best = i;
+    double y0 = std::log(s.p[best - 1] + 1e-30), y1 = std::log(s.p[best] + 1e-30), y2 = std::log(s.p[best + 1] + 1e-30);
+    double d = 0.5 * (y0 - y2) / (y0 - 2 * y1 + y2 + 1e-30);
+    if (db) *db = 10 * std::log10(s.p[best] + 1e-30);
+    return ((double)best + Clamp(d, -0.5, 0.5)) * s.df;
+}
+static double Centroid(const Spec& s, double lo, double hi) {
+    double num = 0, den = 0;
+    for (size_t i = (size_t)(lo / s.df); i < s.p.size() && i * s.df <= hi; i++) { num += s.p[i] * i * s.df; den += s.p[i]; }
+    return den > 0 ? num / den : 0;
+}
+static double Flatness(const Spec& s, double lo, double hi) {  // 1 = white noise, -> 0 = pure tone
+    double lg = 0, ar = 0; int n = 0;
+    for (size_t i = (size_t)(lo / s.df); i < s.p.size() && i * s.df <= hi; i++) { lg += std::log(s.p[i] + 1e-30); ar += s.p[i]; n++; }
+    return n ? std::exp(lg / n) / (ar / n + 1e-30) : 0;
+}
+static double Db(double x) { return 20 * std::log10(x + 1e-12); }
+static double Rms(const std::vector<float>& pcm, size_t f0, size_t f1, int ch = -1) {   // ch -1: both
+    double s = 0; size_t n = 0;
+    for (size_t f = f0; f < f1; f++) for (int c = 0; c < 2; c++) if (ch < 0 || ch == c) { s += (double)pcm[2 * f + c] * pcm[2 * f + c]; n++; }
+    return n ? std::sqrt(s / n) : 0;
+}
+static double Peak(const std::vector<float>& pcm, size_t f0, size_t f1) {
+    double p = 0; for (size_t i = 2 * f0; i < 2 * f1; i++) p = std::max(p, (double)std::fabs(pcm[i])); return p;
+}
+static bool WriteWav(const char* path, const std::vector<float>& pcm) {
+    FILE* f = fopen(path, "wb"); if (!f) return false;
+    uint32_t n = (uint32_t)pcm.size(), bytes = n * 2, rate = FS, br = FS * 4, sz = 36 + bytes, fmt = 16;
+    uint16_t pcmFmt = 1, ch = 2, ba = 4, bits = 16;
+    fwrite("RIFF", 1, 4, f); fwrite(&sz, 4, 1, f); fwrite("WAVEfmt ", 1, 8, f); fwrite(&fmt, 4, 1, f);
+    fwrite(&pcmFmt, 2, 1, f); fwrite(&ch, 2, 1, f); fwrite(&rate, 4, 1, f); fwrite(&br, 4, 1, f);
+    fwrite(&ba, 2, 1, f); fwrite(&bits, 2, 1, f); fwrite("data", 1, 4, f); fwrite(&bytes, 4, 1, f);
+    std::vector<int16_t> s(n);
+    for (uint32_t i = 0; i < n; i++) s[i] = (int16_t)std::lround(Clamp((double)pcm[i], -1.0, 1.0) * 32767);
+    fwrite(s.data(), 2, n, f); fclose(f); return true;
+}
+
+// ---------------- renderer: one full mix + isolated buses (same frames) ----------------
+struct Bus {
+    AudioSynth* s = nullptr; AudioSettings set; std::vector<float> pcm; uint64_t nan = 0, clipPost = 0;
+    void Init(double e, double t, double a, const char* dir = nullptr) { s = Audio::CreateOffline(FS, dir); set.engine = e; set.tyres = t; set.ambient = a; set.master = 1.0; }
+    void Render(const AudioFrame& f, int n) {
+        size_t o = pcm.size(); pcm.resize(o + 2 * (size_t)n); Audio::RenderOffline(s, f, set, &pcm[o], n);
+    }
+    void Done() { AudioStats st = Audio::OfflineStats(s, false); nan = st.nanCount; clipPost = st.clipPost; Audio::DestroyOffline(s); s = nullptr; }
+};
+
+struct TickLog { float rpm, rhoMax, kmh; bool shifting, abs, lim; int gear; };
+
+struct Session {
+    Car c; CarInput in; AudioFrame fr;
+    Bus mix, eng, tyr, amb;
+    std::vector<TickLog> log;
+    double renderSec = 0;
+    bool frozen = false, paused = false;
+    int extraImpacts = 0; float impactSpeed = 0;
+    struct Seg { std::string name; size_t f0, f1; AudioStats st; size_t t0, t1; };
+    std::vector<Seg> segs;
+    Session() {
+        c.Init(CarParams(), nullptr); c.Reset({0, 0, 0}, 0);
+        mix.Init(1, 1, 1); eng.Init(1, 0, 0); tyr.Init(0, 1, 0); amb.Init(0, 0, 1);
+    }
+    double Kmh() const { return Dot(c.vel, c.Fwd()) * 3.6; }
+    void KeepStraight() { in.steer = Clamp(-c.angVel.y * 0.5 - Dot(c.vel, c.Right()) * 0.02, -0.2, 0.2); }
+    // ctl: set inputs (return false to end the segment); ovr: override frame fields after the car fill
+    void Run(const char* name, double maxT, const std::function<bool(double)>& ctl, const std::function<void(double)>& ovr = nullptr) {
+        Seg sg{name, mix.pcm.size() / 2, 0, {}, log.size(), 0};
+        Audio::OfflineStats(mix.s, true);
+        for (double t = 0; t < maxT; t += DT) {
+            in.shiftUp = in.shiftDown = false;
+            if (!ctl(t)) break;
+            if (!frozen) c.Step(in, DT);
+            AudioFrameFromCar(c, in.throttle, fr);
+            fr.paused = paused; fr.impacts += extraImpacts; if (extraImpacts) fr.impactSpeed = impactSpeed;
+            if (ovr) ovr(t);
+            auto t0 = std::chrono::high_resolution_clock::now();
+            mix.Render(fr, SPT);
+            renderSec += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count();
+            eng.Render(fr, SPT); tyr.Render(fr, SPT); amb.Render(fr, SPT);
+            float rm = 0; for (int i = 0; i < 4; i++) rm = std::max(rm, fr.rho[i]);
+            log.push_back({fr.rpm, rm, (float)Kmh(), fr.shifting, fr.abs, fr.limiter, fr.gear});
+        }
+        sg.f1 = mix.pcm.size() / 2; sg.t1 = log.size(); sg.st = Audio::OfflineStats(mix.s, true);
+        segs.push_back(sg);
+    }
+};
+
+static int gHold = 0;
+static void ShiftUpOnly(Session& s, int maxGear) {
+    if (gHold > 0) { gHold--; return; }
+    if (s.c.tel.rpm > s.c.Params().shiftRpm && s.c.gear < maxGear && s.c.gear > 0) { s.in.shiftUp = true; gHold = 150; }
+}
+static void AutoShift(Session& s) {
+    if (gHold > 0) { gHold--; return; }
+    if (s.c.tel.rpm > s.c.Params().shiftRpm && s.c.gear < CarParams::kGears && s.c.gear > 0) { s.in.shiftUp = true; gHold = 150; }
+    else if (s.c.gear > 1 && s.c.tel.rpm < 3800) { s.in.shiftDown = true; gHold = 150; }
+}
+
+// ---------------- the scripted drive ----------------
+static void Drive(Session& S) {
+    Car& c = S.c; CarInput& in = S.in;
+    S.Run("idle", 2.0, [&](double) { in.throttle = 0; in.brake = 0; return true; });
+    double t5 = -1;
+    S.Run("launch 1->5 full throttle", 18.0, [&](double t) {
+        in.throttle = 1; S.KeepStraight(); ShiftUpOnly(S, 5);
+        if (c.gear == 5 && t5 < 0) t5 = t;
+        return !(t5 >= 0 && t - t5 > 1.5);
+    });
+    S.Run("lift: overrun pops + BOV", 3.0, [&](double) { in.throttle = 0; S.KeepStraight(); return true; });
+    S.Run("brake + downshifts (ABS on)", 6.0, [&](double) {
+        in.brake = 1; in.throttle = 0; in.steer = Clamp(-c.angVel.y * 0.5, -0.1, 0.1);
+        if (gHold > 0) gHold--; else if (c.gear > 2 && c.tel.rpm < 5600) { in.shiftDown = true; gHold = 350; }
+        return S.Kmh() > 75;
+    });
+    double tl = -1;
+    S.Run("limiter hold (2nd)", 9.0, [&](double t) {
+        in.brake = 0; in.throttle = 1; S.KeepStraight();
+        if (c.tel.limiter && tl < 0) tl = t;
+        return !(tl >= 0 && t - tl > 1.5);
+    });
+    c.SetAssists(0, 4);
+    S.Run("lock-up (ABS off)", 1.5, [&](double) { in.throttle = 0; in.brake = 1; in.steer = Clamp(-c.angVel.y * 0.5, -0.1, 0.1); return S.Kmh() > 15; });
+    c.SetAssists(4, 4);
+    S.Run("accelerate to 100", 8.0, [&](double) { in.brake = 0; in.throttle = 1; S.KeepStraight(); AutoShift(S); return S.Kmh() < 100; });
+    double steer = 0, integ = 0;
+    S.Run("skidpad ramp ~100 km/h past the limit", 14.0, [&](double) {
+        double err = 100 - S.Kmh(); integ = Clamp(integ + err * DT, -5.0, 5.0);
+        in.throttle = Clamp(0.3 + err * 0.15 + integ * 0.4, 0.0, 1.0); in.brake = 0;
+        steer += DT * 0.05; in.steer = steer; AutoShift(S);
+        double beta = std::atan2(Dot(c.vel, c.Right()), std::max(1.0, Dot(c.vel, c.Fwd()))) / kDeg;
+        return std::fabs(beta) < 14 && S.Kmh() > 60;
+    });
+    S.frozen = true; S.paused = true;
+    S.Run("paused (fade)", 1.2, [&](double) { return true; });
+    S.frozen = false; S.paused = false;
+    c.Reset({0, 0, 0}, 0); in = CarInput(); gHold = 0;
+    c.SetAssists(4, 0);
+    S.Run("wheelspin launch (TC off)", 3.0, [&](double) { in.throttle = 1; S.KeepStraight(); AutoShift(S); return true; });
+    c.SetAssists(4, 4);
+    S.Run("accelerate to 100 (2)", 6.0, [&](double) { in.throttle = 1; S.KeepStraight(); AutoShift(S); return S.Kmh() < 100; });
+    // kerb: left wheels on ridged kerb; synthetic ridge travel velocity (flat plane has no kerbs) + edge thumps
+    S.Run("kerb (left wheels)", 2.0, [&](double) { in.throttle = 0.45; S.KeepStraight(); AutoShift(S); return true; },
+        [&](double t) {
+            double v = std::max(1.0, (double)S.fr.speed), wb = c.Params().wheelbase;
+            for (int i : {FL, RL}) {
+                double tt = t - (i == RL ? wb / v : 0);
+                if (tt < 0) continue;
+                double tv = 0.25 * std::sin(2 * kPi * v * tt / kKerbRidgePitch);
+                if (tt < 0.004 || std::fabs(tt - 1.0) < 0.003) tv += 0.7;   // kerb edge / step
+                S.fr.surface[i] = SURF_KERB; S.fr.travelVel[i] = (float)tv;
+                S.fr.bumpPeak[i] = std::max(S.fr.bumpPeak[i], (float)std::fabs(tv));
+            }
+        });
+    S.Run("wall impact 8 m/s + scrape", 1.5, [&](double) { in.throttle = 0.3; S.KeepStraight(); AutoShift(S); return true; },
+        [&](double t) {
+            if (S.extraImpacts == 0) { S.extraImpacts = 1; S.impactSpeed = 8; S.fr.impacts += 1; S.fr.impactSpeed = 8; }
+            S.fr.wallContact = t > 0.05 && t < 0.85;
+        });
+    S.Run("grass", 2.0, [&](double) { in.throttle = 0.3; S.KeepStraight(); AutoShift(S); return true; },
+        [&](double) { for (int i = 0; i < 4; i++) S.fr.surface[i] = SURF_GRASS; });
+    S.Run("gravel", 1.0, [&](double) { in.throttle = 0.2; S.KeepStraight(); AutoShift(S); return true; },
+        [&](double) { for (int i = 0; i < 4; i++) S.fr.surface[i] = SURF_GRAVEL; });
+    S.Run("coast + brake to idle", 2.5, [&](double) { in.throttle = 0; in.brake = 0.4; S.KeepStraight(); AutoShift(S); return true; });
+}
+
+// ---------------- synthetic-frame checks ----------------
+static AudioFrame BaseFrame() {
+    AudioFrame f; f.speed = 30; f.gear = 4; f.rpm = 4000; f.propRpm = 30 / 0.355f * 3 * 60 / (2 * (float)kPi);
+    for (int i = 0; i < 4; i++) { f.contact[i] = true; f.fz[i] = 3800; f.wheelSpeed[i] = 30; }
+    return f;
+}
+static double TorqueAt(double rpm) {
+    CarParams p; int i = 0;
+    while (i < CarParams::kCurveN - 2 && rpm > p.curveRpm[i + 1]) i++;
+    double t = Clamp((rpm - p.curveRpm[i]) / (p.curveRpm[i + 1] - p.curveRpm[i]), 0.0, 1.0);
+    return p.curveNm[i] + (p.curveNm[i + 1] - p.curveNm[i]) * t;
+}
+// Render `sec` seconds of a fixed frame on bus b (appends to b.pcm); returns first frame index.
+static size_t Hold(Bus& b, const AudioFrame& f, double sec) {
+    size_t f0 = b.pcm.size() / 2;
+    for (int k = 0; k < (int)(sec * 1000); k++) b.Render(f, SPT);
+    return f0;
+}
+
+static void EngineOrders(Session& S) {
+    printf("\n== Engine orders: steady full load (synthetic frames), engine bus only, 16384-pt FFT (2.9 Hz bins) ==\n");
+    printf("  rpm   | top peak Hz | 3x expect | err   | 1.5x peak Hz (expect) err, level vs top | 6x peak rel | verdict\n");
+    int pass = 0, n = 0;
+    for (double r : {2500.0, 4000.0, 5500.0, 7000.0}) {
+        Bus b; b.Init(1, 0, 0);
+        AudioFrame f = BaseFrame(); f.rpm = (float)r; f.throttle = f.pedal = 1; f.boost = (float)Clamp((r - 2000) / 2500, 0.0, 1.0);
+        f.engineTorque = (float)TorqueAt(r);
+        Hold(b, f, 1.0);
+        Spec s = Spectrum(b.pcm, 48000 - 16384, 16384);
+        double topDb, h15Db, h6Db, e3 = 3 * r / 60, e15 = 1.5 * r / 60;
+        double top = PeakHz(s, 20, 5000, &topDb);
+        double h15 = PeakHz(s, e15 * 0.94, e15 * 1.06, &h15Db);
+        double h6 = PeakHz(s, 2 * e3 * 0.96, 2 * e3 * 1.04, &h6Db);
+        double err = (top / e3 - 1) * 100, err15 = (h15 / e15 - 1) * 100;
+        bool ok = std::fabs(err) < 3 && std::fabs(err15) < 3 && h15Db - topDb > -30;
+        pass += ok; n++;
+        printf("  %5.0f | %8.1f    | %7.1f   | %+4.1f%% | %7.1f (%6.1f) %+4.1f%%, %+5.1f dB        | %+5.1f dB   | %s\n",
+               r, top, e3, err, h15, e15, err15, h15Db - topDb, h6Db - topDb, ok ? "PASS" : "FAIL");
+        b.Done();
+    }
+    // overrun timbre: thinner (lower centroid of tonal part / weaker 3rd order relative to 1.5)
+    {
+        Bus b; b.Init(1, 0, 0);
+        AudioFrame f = BaseFrame(); f.rpm = 6000; f.throttle = f.pedal = 0; f.engineTorque = -60;
+        Hold(b, f, 1.0);
+        Spec s = Spectrum(b.pcm, 48000 - 16384, 16384);
+        double topDb, h15Db; double top = PeakHz(s, 20, 5000, &topDb); PeakHz(s, 140, 160, &h15Db);
+        double rmsO = Rms(b.pcm, 48000 - 16384, 48000);
+        Bus b2; b2.Init(1, 0, 0); AudioFrame g = f; g.throttle = g.pedal = 1; g.engineTorque = (float)TorqueAt(6000); g.boost = 1;
+        Hold(b2, g, 1.0); Spec s2 = Spectrum(b2.pcm, 48000 - 16384, 16384); double rmsL = Rms(b2.pcm, 48000 - 16384, 48000);
+        printf("  overrun 6000 rpm: top %.1f Hz (3x = 300), 1.5x %+.1f dB vs top; level %.1f dBFS vs full load %.1f dBFS; centroid %.0f Hz vs %.0f Hz (load)\n",
+               top, h15Db - topDb, Db(rmsO), Db(rmsL), Centroid(s, 50, 8000), Centroid(s2, 50, 8000));
+        b.Done(); b2.Done();
+    }
+    // the real car: windows inside the full-throttle pull where rpm barely moves
+    printf("  real-car pull (launch segment), 8192-pt windows with rpm spread < 2%%:\n");
+    const auto& sg = S.segs[1];
+    int shown = 0; double lastRpm = 0;
+    for (size_t t = sg.t0 + 200; t + 171 < sg.t1 && shown < 8; t += 20) {
+        double lo = 1e9, hi = 0, mean = 0; bool sh = false;
+        for (size_t k = t; k < t + 171; k++) { lo = std::min(lo, (double)S.log[k].rpm); hi = std::max(hi, (double)S.log[k].rpm); mean += S.log[k].rpm; sh |= S.log[k].shifting; }
+        mean /= 171;
+        if (sh || hi - lo > 0.02 * mean || mean < 3000 || std::fabs(mean - lastRpm) < 700) continue;
+        Spec s = Spectrum(S.eng.pcm, t * SPT, 8192);
+        double db; double top = PeakHz(s, 20, 5000, &db);
+        double err = (top / (3 * mean / 60) - 1) * 100;
+        printf("    gear %d rpm %.0f (%.0f..%.0f): top %.1f Hz, 3x = %.1f Hz, err %+.1f%% -> %s\n", S.log[t].gear, mean, lo, hi, top, 3 * mean / 60, err,
+               std::fabs(err) < 3 ? "PASS" : "FAIL");
+        n++; pass += std::fabs(err) < 3; shown++; lastRpm = mean;
+    }
+    printf("  engine order checks: %d/%d PASS\n", pass, n);
+}
+
+static void TyreChecks() {
+    printf("\n== Tyres: rho sweep (all 4 wheels, 30 m/s, slipSpeed = 3.5*rho, Fz 3800 N), tyre bus only ==\n");
+    printf("  rho  | RMS dBFS | centroid Hz | flatness (1=noise,0=tone) | dominant Hz\n");
+    Bus b; b.Init(0, 1, 0);
+    double prev = -1e9; bool mono = true;
+    for (double r = 0; r <= 1.801; r += 0.1) {
+        AudioFrame f = BaseFrame();
+        for (int i = 0; i < 4; i++) { f.rho[i] = (float)r; f.slipSpeed[i] = (float)(3.5 * r); f.alphaDeg[i] = (float)(7 * r); }
+        size_t f0 = Hold(b, f, 1.2);                // 0.2 s settle, 1.0 s measured (squeal grain is random)
+        size_t m0 = f0 + 57600 - 16384;
+        double rms = Rms(b.pcm, f0 + 9600, f0 + 57600);
+        Spec s = Spectrum(b.pcm, m0, 16384);
+        double dom = PeakHz(s, 100, 8000);
+        double d = Db(rms);
+        // strictly rising up to the squeal plateau; past rho 1.4 it saturates (allow 0.3 dB of grain noise)
+        if (r > 0.25 && d < prev - (r > 1.45 ? 0.3 : 0.0)) mono = false;
+        printf("  %.1f  | %7.1f  | %8.0f    | %.3f                     | %6.0f\n", r, rms > 1e-7 ? d : -140.0, rms > 1e-7 ? Centroid(s, 100, 10000) : 0.0,
+               rms > 1e-7 ? Flatness(s, 200, 6000) : 0.0, rms > 1e-7 ? dom : 0.0);
+        if (rms > 1e-7) prev = d;
+    }
+    printf("  level monotonic in rho (strict to 1.4, 0.3 dB plateau tolerance beyond): %s\n", mono ? "PASS" : "FAIL");
+    b.Done();
+
+    printf("\n== Tyres: single wheel squeal (rho 1.3, slipSpeed 4.5 m/s) - pitch and stereo ==\n");
+    const char* nm[4] = {"FL", "FR", "RL", "RR"};
+    double pitch[4];
+    for (int w = 0; w < 4; w++) {
+        Bus t; t.Init(0, 1, 0);
+        AudioFrame f = BaseFrame(); f.rho[w] = 1.3f; f.slipSpeed[w] = 4.5f;
+        size_t f0 = Hold(t, f, 0.8);
+        Spec s = Spectrum(t.pcm, f0 + 38400 - 32768, 32768);
+        pitch[w] = PeakHz(s, 500, 2000);
+        double l = Rms(t.pcm, f0 + 9600, f0 + 38400, 0), r = Rms(t.pcm, f0 + 9600, f0 + 38400, 1);
+        printf("  %s: squeal peak %.0f Hz, L %.1f dBFS R %.1f dBFS (L-R %+.1f dB)\n", nm[w], pitch[w], Db(l), Db(r), Db(l) - Db(r));
+        t.Done();
+    }
+    printf("  rear vs front pitch: %.0f vs %.0f Hz (%.0f%% lower) -> %s\n", pitch[2], pitch[0], (1 - pitch[2] / pitch[0]) * 100, pitch[2] < pitch[0] * 0.95 ? "PASS" : "FAIL");
+    // lock-up and wheelspin
+    {
+        Bus t; t.Init(0, 1, 0);
+        AudioFrame f = BaseFrame(); f.rho[0] = 2.0f; f.slipSpeed[0] = 15; f.kappa[0] = -0.6f; f.wheelSpeed[0] = 12;
+        size_t f0 = Hold(t, f, 0.8);
+        Spec s = Spectrum(t.pcm, f0 + 38400 - 32768, 32768);
+        printf("  FL lock-up (kappa -0.6): peak %.0f Hz (vs %.0f cornering), centroid %.0f Hz, RMS %.1f dBFS\n", PeakHz(s, 500, 2500), pitch[0],
+               Centroid(s, 100, 10000), Db(Rms(t.pcm, f0 + 9600, f0 + 38400)));
+        t.Done();
+        Bus u; u.Init(0, 1, 0);
+        AudioFrame g = BaseFrame(); g.speed = 4; g.rho[2] = g.rho[3] = 1.6f; g.kappa[2] = g.kappa[3] = 0.5f; g.slipSpeed[2] = g.slipSpeed[3] = 5;
+        g.wheelSpeed[2] = g.wheelSpeed[3] = 9;
+        size_t g0 = Hold(u, g, 0.8);
+        Spec s2 = Spectrum(u.pcm, g0 + 38400 - 32768, 32768);
+        printf("  rear wheelspin at 4 m/s (kappa 0.5): peak %.0f Hz, RMS %.1f dBFS\n", PeakHz(s2, 500, 2500), Db(Rms(u.pcm, g0 + 9600, g0 + 38400)));
+        u.Done();
+        Bus v; v.Init(0, 1, 0);
+        AudioFrame h = BaseFrame(); for (int i = 0; i < 4; i++) { h.rho[i] = 1.3f; h.slipSpeed[i] = 4.5f; h.surface[i] = SURF_GRASS; }
+        size_t h0 = Hold(v, h, 0.8);
+        Spec s3 = Spectrum(v.pcm, h0 + 38400 - 32768, 32768);
+        printf("  same slide on grass: RMS %.1f dBFS, flatness %.3f (noise-like, no squeal), centroid %.0f Hz\n", Db(Rms(v.pcm, h0 + 9600, h0 + 38400)),
+               Flatness(s3, 200, 6000), Centroid(s3, 50, 10000));
+        v.Done();
+        Bus z; z.Init(0, 1, 0);
+        AudioFrame k = BaseFrame(); k.speed = 0.1f; for (int i = 0; i < 4; i++) { k.rho[i] = 1.3f; k.slipSpeed[i] = 0.1f; k.wheelSpeed[i] = 0.1f; }
+        size_t k0 = Hold(z, k, 0.5);
+        printf("  at 0.1 m/s with rho 1.3: RMS %.1f dBFS (silent at very low speed)\n", Db(Rms(z.pcm, k0 + 4800, k0 + 24000)));
+        z.Done();
+    }
+}
+
+// Rhythm of a pulsed source: envelope (1 ms RMS) spectrum peak.
+static double EnvelopeRate(const std::vector<float>& pcm, size_t f0, int ms, double lo, double hi) {
+    std::vector<float> env(ms);
+    for (int k = 0; k < ms; k++) env[k] = (float)Rms(pcm, f0 + (size_t)k * 48, f0 + (size_t)k * 48 + 48);
+    double mean = 0; for (float e : env) mean += e; mean /= ms;
+    for (float& e : env) e -= (float)mean;
+    int n = 1; while (n * 2 <= ms) n *= 2;
+    Spec s = Spectrum(env, 0, n, 1000, 1);
+    return PeakHz(s, lo, hi);
+}
+
+static void AmbientChecks() {
+    printf("\n== Ambient ==\n");
+    {
+        Bus b; b.Init(0, 0, 1);
+        AudioFrame f = BaseFrame(); f.abs = true; f.brake = 1;
+        size_t f0 = Hold(b, f, 2.5);
+        printf("  ABS chatter: envelope modulation %.1f Hz (target 15-20)\n", EnvelopeRate(b.pcm, f0 + 4800, 2048, 5, 60));
+        b.Done();
+    }
+    {
+        Bus b; b.Init(0, 0, 1);
+        AudioFrame f = BaseFrame(); f.speed = 25; f.surface[0] = f.surface[2] = SURF_KERB;
+        size_t f0 = Hold(b, f, 1.0);
+        Spec s = Spectrum(b.pcm, f0 + 48000 - 32768, 32768);
+        double l = Rms(b.pcm, f0 + 9600, f0 + 48000, 0), r = Rms(b.pcm, f0 + 9600, f0 + 48000, 1);
+        printf("  kerb (left wheels) at 25 m/s: rumble fundamental %.1f Hz (expect speed/0.5 = 50.0), L-R %+.1f dB\n", PeakHz(s, 20, 150), Db(l) - Db(r));
+        b.Done();
+    }
+    printf("  wind/road vs speed (ambient bus, asphalt, no slip):\n");
+    for (double v : {10.0, 30.0, 50.0, 70.0, 80.0}) {
+        Bus b; b.Init(0, 0, 1);
+        AudioFrame f = BaseFrame(); f.speed = (float)v; f.propRpm = (float)(v / 0.355 * 3 * 60 / (2 * kPi)); f.engineTorque = 200;
+        for (int i = 0; i < 4; i++) f.wheelSpeed[i] = (float)v;
+        size_t f0 = Hold(b, f, 0.6);
+        Spec s = Spectrum(b.pcm, f0 + 28800 - 16384, 16384);
+        printf("    %3.0f km/h: RMS %6.1f dBFS, centroid %5.0f Hz, whine peak %.0f Hz (final-drive mesh expect %.0f)\n", v * 3.6,
+               Db(Rms(b.pcm, f0 + 9600, f0 + 28800)), Centroid(s, 20, 10000), PeakHz(s, 13 * f.propRpm / 60 * 0.9, 13 * f.propRpm / 60 * 1.1), 13 * f.propRpm / 60);
+        b.Done();
+    }
+}
+
+static void Robustness() {
+    printf("\n== Robustness ==\n");
+    Bus b; b.Init(1, 1, 1);
+    AudioFrame f = BaseFrame();
+    volatile float big = 1e30f; const float inf = big * big, nan = inf - inf;
+    f.rpm = nan; f.rho[0] = inf; f.engineTorque = -inf; f.speed = nan; f.slipSpeed[1] = 1e30f; f.fz[2] = -5;
+    Hold(b, f, 0.3);
+    AudioFrame g = BaseFrame(); g.rpm = 1e9f; g.limiterRpm = 0; g.idleRpm = -1; g.maxTorque = 0;
+    Hold(b, g, 0.3);
+    AudioSettings s = b.set; s.master = 1e9; b.set = s; Hold(b, BaseFrame(), 0.2);
+    s.enabled = false; b.set = s; size_t z0 = Hold(b, BaseFrame(), 0.1);
+    AudioStats st = Audio::OfflineStats(b.s, false);
+    bool finite = true; for (float x : b.pcm) finite &= std::isfinite(x) != 0;
+    printf("  garbage frames (NaN/Inf/huge) + master 1e9 + disabled: output finite %s, NaN caught %llu, clip after limiter %llu, peak %.3f, disabled RMS %.1f dBFS -> %s\n",
+           finite ? "yes" : "NO", (unsigned long long)st.nanCount, (unsigned long long)st.clipPost, st.peakPost, Db(Rms(b.pcm, z0, z0 + 4800)),
+           finite && st.clipPost == 0 ? "PASS" : "FAIL");
+    b.Done();
+    AudioSynth* nul = nullptr; float tmp[8]; Audio::RenderOffline(nul, AudioFrame(), AudioSettings(), tmp, 4);
+}
+
+// ---------------- optional recordings: generated test set (never real recordings) ----------------
+static bool WriteWavFile(const std::string& path, const std::vector<float>& L, const std::vector<float>* R, int rate, int bits, bool isFloat) {
+    FILE* f = fopen(path.c_str(), "wb"); if (!f) return false;
+    uint16_t ch = R ? 2 : 1, tag = isFloat ? 3 : 1, bps = (uint16_t)(bits / 8), ba = (uint16_t)(ch * bps), bt = (uint16_t)bits;
+    uint32_t n = (uint32_t)L.size(), bytes = n * ba, sz = 36 + bytes, fmt = 16, r = (uint32_t)rate, br = r * ba;
+    fwrite("RIFF", 1, 4, f); fwrite(&sz, 4, 1, f); fwrite("WAVEfmt ", 1, 8, f); fwrite(&fmt, 4, 1, f);
+    fwrite(&tag, 2, 1, f); fwrite(&ch, 2, 1, f); fwrite(&r, 4, 1, f); fwrite(&br, 4, 1, f); fwrite(&ba, 2, 1, f); fwrite(&bt, 2, 1, f);
+    fwrite("data", 1, 4, f); fwrite(&bytes, 4, 1, f);
+    for (uint32_t i = 0; i < n; i++) for (int c = 0; c < ch; c++) {
+        float x = (float)Clamp((double)(c ? (*R)[i] : L[i]), -1.0, 1.0);
+        if (isFloat) fwrite(&x, 4, 1, f);
+        else if (bits == 16) { int16_t v = (int16_t)std::lround(x * 32767); fwrite(&v, 2, 1, f); }
+        else { int32_t v = (int32_t)std::lround(x * 8388607); fwrite(&v, 3, 1, f); }
+    }
+    fclose(f); return true;
+}
+// A seamless engine loop: an exact whole number of 720-degree cycles, partials given as crank orders.
+static void EngineLoop(const std::string& path, double rpm, int rate, int bits, bool isFloat, bool stereo,
+                       std::initializer_list<std::pair<double, double>> parts, double phase0) {
+    double fc = rpm / 120; int C = (int)std::ceil(fc); size_t len = (size_t)std::llround(C * rate / fc); fc = C * (double)rate / len;
+    std::vector<float> l(len), r(len);
+    for (size_t i = 0; i < len; i++) {
+        double x = 0;
+        for (auto& p : parts) x += p.second * std::sin(2 * kPi * p.first * 2 * fc * i / rate + phase0);
+        l[i] = r[i] = (float)(0.3 * x);   // identical channels: stereo and mono files must match in level
+    }
+    WriteWavFile(path, l, stereo ? &r : nullptr, rate, bits, isFloat);
+}
+
+static void SampleChecks() {
+    namespace fsys = std::filesystem;
+    printf("\n== Optional recordings (generated test loops in build\\test_sounds, not real recordings) ==\n");
+    const std::string A = "build\\test_sounds\\sweep\\", B = "build\\test_sounds\\onoff\\";
+    std::error_code ec;
+    fsys::remove_all("build\\test_sounds", ec);
+    fsys::create_directories(A + "engine", ec); fsys::create_directories(A + "tyres", ec); fsys::create_directories(B + "engine", ec);
+    // Set A: on_ loops only, 1500..7500 every 1000 rpm, order 3 + 6. Mixed formats/rates to exercise the
+    // reader + resampler. Neighbouring loops are in quadrature so an equal-power fade must sum flat.
+    const int rates[3] = {44100, 48000, 22050}, bitsA[3] = {16, 24, 32};
+    int idx = 0;
+    for (double r = 1500; r <= 7500; r += 1000, idx++) {
+        char nm[64]; snprintf(nm, sizeof nm, "on_%.0f.wav", r);
+        EngineLoop(A + "engine\\" + nm, r, rates[idx % 3], bitsA[idx % 3], idx % 3 == 2, idx % 2 == 1, {{3.0, 1.0}, {6.0, 0.4}}, (idx % 2) * kPi / 2);
+    }
+    { FILE* f = fopen((A + "engine\\engine.ini").c_str(), "wb"); if (f) { fputs("[engine]\r\ngain=1\r\ncabin=0\r\n[on_7500]\r\nrpm=7500\r\ngain=1\r\n", f); fclose(f); } }
+    { std::vector<float> s(48000); for (int i = 0; i < 48000; i++) s[i] = (float)(0.5 * std::sin(2 * kPi * 950 * i / 48000.0)); WriteWavFile(A + "tyres\\squeal.wav", s, nullptr, 48000, 16, false); }
+    // Set B: one on and one off loop at 4000 rpm with different marker orders (6 vs 1.5)
+    EngineLoop(B + "engine\\on_4000.wav", 4000, 48000, 16, false, false, {{6.0, 1.0}}, 0);
+    EngineLoop(B + "engine\\off_4000.wav", 4000, 44100, 24, false, true, {{1.5, 1.0}}, 0);
+
+    // (a) + (b): rpm sweep 1500 -> 7500 in 8 s at full load
+    Bus b; b.s = Audio::CreateOffline(FS, A.c_str()); b.set.engine = 1; b.set.tyres = 0; b.set.ambient = 0; b.set.master = 1;
+    printf("  set A loaded: %d files\n", Audio::OfflineStats(b.s, false).samplesLoaded);
+    AudioFrame f = BaseFrame(); f.throttle = f.pedal = 1; f.engineTorque = 665; f.rpm = 1500;
+    Hold(b, f, 0.3);
+    size_t s0 = b.pcm.size() / 2;
+    std::vector<float> rpmAt;
+    for (int k = 0; k < 8000; k++) { f.rpm = (float)(1500 + 6000 * k / 8000.0); rpmAt.push_back(f.rpm); b.Render(f, SPT); }
+    size_t s1 = b.pcm.size() / 2;
+    double lo = 1e9, hi = -1e9, maxStep = 0, prev = 0, maxD = 0;
+    for (size_t w = s0; w + 2400 <= s1; w += 2400) {   // 50 ms: several periods even at 1500 rpm
+        double d = Db(Rms(b.pcm, w, w + 2400));
+        lo = std::min(lo, d); hi = std::max(hi, d);
+        if (w > s0) maxStep = std::max(maxStep, std::fabs(d - prev));
+        prev = d;
+    }
+    for (size_t i = 2 * s0 + 2; i < 2 * s1; i++) maxD = std::max(maxD, (double)std::fabs(b.pcm[i] - b.pcm[i - 2]));
+    f.rpm = 7500; size_t h0 = Hold(b, f, 0.5); double maxD75 = 0;
+    for (size_t i = 2 * h0 + 4800; i < b.pcm.size(); i++) maxD75 = std::max(maxD75, (double)std::fabs(b.pcm[i] - b.pcm[i - 2]));
+    printf("  (a) sweep 1500->7500 rpm, 50 ms RMS windows: level range %.2f dB (min %.1f, max %.1f dBFS), max window-to-window step %.2f dB -> %s\n",
+           hi - lo, lo, hi, maxStep, (hi - lo < 1.5 && maxStep < 1.0) ? "PASS" : "FAIL");
+    printf("      max sample-to-sample delta during sweep %.4f vs steady 7500 rpm %.4f (ratio %.2f; a click would be >> 1) -> %s\n",
+           maxD, maxD75, maxD / maxD75, maxD / maxD75 < 1.15 ? "PASS" : "FAIL");
+    printf("  (b) pitch tracking (steady rpm, 16384-pt FFT):\n");
+    int okb = 0, nb = 0;
+    for (double r : {2000.0, 3000.0, 4500.0, 5200.0, 6800.0, 7300.0}) {
+        f.rpm = (float)r; size_t q = Hold(b, f, 0.6);
+        Spec s = Spectrum(b.pcm, q + 28800 - 16384, 16384);
+        double pk = PeakHz(s, 20, 5000), err = (pk / (3 * r / 60) - 1) * 100;
+        printf("      %4.0f rpm: peak %.1f Hz, 3x = %.1f Hz, err %+.2f%%\n", r, pk, 3 * r / 60, err);
+        okb += std::fabs(err) < 1; nb++;
+    }
+    printf("      -> %d/%d within 1%% %s\n", okb, nb, okb == nb ? "PASS" : "FAIL");
+    // recorded squeal follows the synth squeal pitch (front 950 Hz reference * slip factors)
+    {
+        Bus t; t.s = Audio::CreateOffline(FS, A.c_str()); t.set.engine = 0; t.set.tyres = 1; t.set.ambient = 0; t.set.master = 1;
+        AudioFrame g = BaseFrame(); g.rho[0] = 1.3f; g.slipSpeed[0] = 4.5f; g.rho[2] = 1.3f; g.slipSpeed[2] = 4.5f;
+        size_t q = Hold(t, g, 0.8); Spec s = Spectrum(t.pcm, q + 38400 - 32768, 32768);
+        double p1 = PeakHz(s, 600, 1300), p1db, p2db; PeakHz(s, 900, 1300, &p1db); double p2 = PeakHz(s, 600, 950, &p2db);
+        printf("  squeal.wav (950 Hz sine) on FL + RL: peaks %.0f Hz and %.0f Hz (synth pitches ~1015 / ~850) -> %s\n", std::max(p1, p2), std::min(p1, p2) < 950 ? p2 : p1,
+               std::fabs(std::max(p1, p2) - 1015) < 40 ? "PASS" : "CHECK");
+        t.Done();
+    }
+    b.Done();
+    // (c) on/off blend vs throttle at 4000 rpm (load = throttle here)
+    printf("  (c) on/off blend at 4000 rpm: marker power on (order 6, 400 Hz) vs off (order 1.5, 100 Hz)\n");
+    printf("      load | on share measured | sin^2(load*pi/2) | total power dB\n");
+    Bus c; c.s = Audio::CreateOffline(FS, B.c_str()); c.set.engine = 1; c.set.tyres = 0; c.set.ambient = 0; c.set.master = 1;
+    int okc = 0;
+    for (double L : {0.0, 0.25, 0.5, 0.75, 1.0}) {
+        AudioFrame g = BaseFrame(); g.rpm = 4000; g.throttle = g.pedal = (float)L; g.engineTorque = (float)(L * 665);
+        size_t q = Hold(c, g, 0.6); Spec s = Spectrum(c.pcm, q + 28800 - 16384, 16384);
+        double pOn = 0, pOff = 0;
+        for (size_t i = 0; i < s.p.size(); i++) { double hz = i * s.df; if (std::fabs(hz - 400) < 15) pOn += s.p[i]; if (std::fabs(hz - 100) < 15) pOff += s.p[i]; }
+        double share = pOn / (pOn + pOff + 1e-30), want = std::pow(std::sin(L * kPi / 2), 2);
+        okc += std::fabs(share - want) < 0.03;
+        printf("      %.2f | %.3f             | %.3f            | %6.2f\n", L, share, want, 10 * std::log10(pOn + pOff + 1e-30));
+    }
+    printf("      -> %s\n", okc == 5 ? "PASS (equal-power, follows throttle)" : "FAIL");
+    c.Done();
+    // (c2) one side missing: on-only (set A) and off-only (set C) still sound on load and on overrun
+    {
+        const std::string Cdir = "build\\test_sounds\\offonly\\";
+        fsys::create_directories(Cdir + "engine", ec);
+        EngineLoop(Cdir + "engine\\off_3000.wav", 3000, 48000, 16, false, false, {{3.0, 1.0}, {1.5, 0.5}}, 0);
+        printf("  (c2) missing side fallback (level dBFS at load 0 / 1):");
+        for (int k = 0; k < 2; k++) {
+            Bus x; x.Init(1, 0, 0, k ? Cdir.c_str() : A.c_str());
+            for (double r : {3000.0, 6000.0}) {
+                double d[2];
+                for (int L = 0; L < 2; L++) {
+                    AudioFrame g = BaseFrame(); g.rpm = (float)r; g.throttle = g.pedal = (float)L; g.engineTorque = L ? 600.f : -60.f;
+                    size_t q = Hold(x, g, 0.4); d[L] = Db(Rms(x.pcm, q + 9600, q + 19200));
+                }
+                printf("  %s %4.0f rpm %.1f / %.1f", k ? "off-only" : "on-only", r, d[0], d[1]);
+            }
+            x.Done();
+        }
+        printf("\n");
+    }
+    // (d) missing folder -> identical to the pure synth
+    {
+        Bus x; x.s = Audio::CreateOffline(FS, "build\\no_such_sounds_dir\\"); x.set.master = 1;
+        Bus y; y.s = Audio::CreateOffline(FS); y.set.master = 1;
+        AudioFrame g = BaseFrame(); g.rpm = 5000; g.throttle = g.pedal = 1; g.engineTorque = 600; g.rho[0] = 1.2f; g.slipSpeed[0] = 3;
+        Hold(x, g, 0.5); Hold(y, g, 0.5);
+        double md = 0; for (size_t i = 0; i < x.pcm.size(); i++) md = std::max(md, (double)std::fabs(x.pcm[i] - y.pcm[i]));
+        printf("  (d) missing folder: %d files loaded, max |difference| vs pure synth %.3g -> %s\n", Audio::OfflineStats(x.s, false).samplesLoaded, md,
+               md == 0 ? "PASS" : "FAIL");
+        x.Done(); y.Done();
+    }
+}
+
+// ---------------- noise bed ("rain on a metal roof") checks ----------------
+// Frames are recorded once from the physics, then rendered three ways (engine bus, noise bed =
+// tyres + ambient, full mix) with and without the recordings in data/sounds.
+static double BandPow(const Spec& s, double lo, double hi) {
+    double p = 0; for (size_t i = (size_t)(lo / s.df); i < s.p.size() && i * s.df < hi; i++) p += s.p[i]; return p;
+}
+struct NoiseResult { double bedVsEng = 0, hfVsEng = 0, hfEng = 0, hfBed = 0, crest = 0, crestMax = 0, kurt = 0, kurtD = 0, kurtDq = 0, crestMaxQ = 0, kurtDe = 0; int n = 0, nq = 0; };
+// window = 16384 samples (341 ms); pick(frame range) decides which windows count
+static NoiseResult MeasureNoise(const std::vector<AudioFrame>& fr, const char* dir, const std::function<bool(size_t, size_t)>& pick) {
+    Bus eng, bed, mix; eng.Init(1, 0, 0, dir); bed.Init(0, 1, 1, dir); mix.Init(1, 1, 1, dir);
+    for (auto& f : fr) { eng.Render(f, SPT); bed.Render(f, SPT); mix.Render(f, SPT); }
+    const int N = 16384;
+    double sBed = 0, sEng = 0, sHF = 0, sEB = 0, sHFe = 0, sHFb = 0; NoiseResult r;
+    for (size_t w = 0; (w + 1) * N <= mix.pcm.size() / 2; w++) {
+        size_t a = w * N, t0 = a / SPT, t1 = (a + N) / SPT;
+        if (!pick(t0, t1)) continue;
+        double pe = 0, pb = 0, pk = 0, m4 = 0, d2 = 0, d4 = 0, prev = 0, e2 = 0, e4 = 0, eprev = 0;
+        for (size_t i = a; i < a + N; i++) {
+            double e = 0.5 * (eng.pcm[2 * i] + eng.pcm[2 * i + 1]), b = 0.5 * (bed.pcm[2 * i] + bed.pcm[2 * i + 1]);
+            pe += e * e; pb += b * b; m4 += b * b * b * b; pk = std::max(pk, std::fabs(b));
+            double d = b - prev; prev = b; double de = e - eprev; eprev = e;
+            if (i > a) { d2 += d * d; d4 += d * d * d * d; e2 += de * de; e4 += de * de * de * de; }
+        }
+        pe /= N; pb /= N; m4 /= N; d2 /= (N - 1); d4 /= (N - 1); e2 /= (N - 1); e4 /= (N - 1);
+        r.kurtDe += e2 > 0 ? e4 / (e2 * e2) : 0;
+        // event-free = no gear change / wall impact in the window (clunks and thuds are wanted impulses)
+        const size_t tl = std::min(t1, fr.size() - 1);
+        const bool quiet = fr[tl].gearChanges == fr[t0].gearChanges && fr[tl].impacts == fr[t0].impacts;
+        Spec s = Spectrum(mix.pcm, a, N), se = Spectrum(eng.pcm, a, N), sb = Spectrum(bed.pcm, a, N);
+        double eb = BandPow(s, 80, 1000);
+        sBed += pb; sEng += pe; sHF += BandPow(s, 2000, 8000); sEB += eb; sHFe += BandPow(se, 2000, 8000); sHFb += BandPow(sb, 2000, 8000);
+        double cr = pb > 0 ? 20 * std::log10(pk / std::sqrt(pb)) : 0;
+        r.crest += cr; r.crestMax = std::max(r.crestMax, cr);
+        r.kurt += pb > 0 ? m4 / (pb * pb) : 0; double kd = d2 > 0 ? d4 / (d2 * d2) : 0; r.kurtD += kd; r.n++;
+        if (quiet) { r.kurtDq += kd; r.crestMaxQ = std::max(r.crestMaxQ, cr); r.nq++; }
+        if (kd > 8 && getenv("NOISE_DIAG")) {
+            int surf[5] = {}; float bp = 0, rho = 0, ss = 0; int abs = 0, wall = 0;
+            for (size_t t = t0; t < t1 && t < fr.size(); t++) for (int i = 0; i < 4; i++) {
+                surf[std::clamp(fr[t].surface[i], 0, 4)]++; bp = std::max(bp, fr[t].bumpPeak[i]); rho = std::max(rho, fr[t].rho[i]);
+                ss = std::max(ss, fr[t].slipSpeed[i]); abs += fr[t].abs && i == 0; wall += fr[t].wallContact && i == 0;
+            }
+            int gc = fr[std::min(t1, fr.size() - 1)].gearChanges - fr[t0].gearChanges;
+            printf("      diag: t %5.1f s kurt d/dt %6.1f crest %4.1f dB | %3.0f km/h surf asph/kerb/grass/grav/dirt %d/%d/%d/%d/%d bumpPk %.2f rho %.2f slip %.1f abs %d wall %d shifts %d\n",
+                   t0 / 1000.0, kd, cr, fr[t0].speed * 3.6, surf[0], surf[1], surf[2], surf[3], surf[4], bp, rho, ss, abs, wall, gc);
+        }
+    }
+    if (r.nq) r.kurtDq /= r.nq;
+    if (r.n) { r.crest /= r.n; r.kurt /= r.n; r.kurtD /= r.n; r.kurtDe /= r.n;r.bedVsEng = 10 * std::log10((sBed + 1e-30) / (sEng + 1e-30)); r.hfVsEng = 10 * std::log10((sHF + 1e-30) / (sEB + 1e-30)); r.hfEng = 10 * std::log10((sHFe + 1e-30) / (sEB + 1e-30)); r.hfBed = 10 * std::log10((sHFb + 1e-30) / (sEB + 1e-30)); }
+    eng.Done(); bed.Done(); mix.Done();
+    return r;
+}
+static void PrintNoise(const char* name, const NoiseResult& r) {
+    printf("  %-48s %3d | %+6.1f | %+6.1f (eng %+6.1f, bed %+6.1f) | %4.1f / %4.1f (no-event %4.1f) | %4.1f | %5.1f (no-event %5.1f) | eng %5.1f\n", name, r.n,
+           r.bedVsEng, r.hfVsEng, r.hfEng, r.hfBed, r.crest, r.crestMax, r.crestMaxQ, r.kurt, r.kurtD, r.kurtDq, r.kurtDe);
+}
+static void NoiseChecks() {
+    printf("\n== Noise bed vs engine (target: bed >= 10-15 dB under the engine at cruise, little 2-8 kHz, Gaussian-like bed) ==\n");
+    printf("  kurtosis: Gaussian noise = 3.0; impulsive 'rain' textures >> 3, esp. of the 1st difference (HF clicks)\n");
+    printf("  %-48s %3s | bed-eng dB | mix 2-8k vs 80-1k dB (HF from eng / bed bus) | bed crest avg/max dB | kurt | kurt d/dt\n", "scene [engine source]", "win");
+    const std::string snd = DataDir() + "sounds\\";
+    // flat plane: steady 150 km/h straight cruise in top-ish gear
+    std::vector<AudioFrame> cruise;
+    {
+        Car c; c.Init(CarParams(), nullptr); c.Reset({0, 0, 0}, 0);
+        CarInput in; AudioFrame f; double integ = 0; int hold = 0;
+        for (int i = 0; i < 14000; i++) {
+            double kmh = Dot(c.vel, c.Fwd()) * 3.6, err = 150 - kmh;
+            if (i < 7000 && kmh < 150) in.throttle = 1;
+            else { integ = Clamp(integ + err * DT, -5.0, 5.0); in.throttle = Clamp(0.35 + err * 0.15 + integ * 0.4, 0.0, 1.0); }
+            in.steer = Clamp(-c.angVel.y * 0.5 - Dot(c.vel, c.Right()) * 0.02, -0.2, 0.2);
+            in.shiftUp = in.shiftDown = false;
+            if (hold > 0) hold--; else if (c.tel.rpm > 7200 && c.gear < 6) { in.shiftUp = true; hold = 150; } else if (c.gear > 1 && c.tel.rpm < 3800) { in.shiftDown = true; hold = 150; }
+            c.Step(in, DT); AudioFrameFromCar(c, in.throttle, f); cruise.push_back(f);
+        }
+    }
+    std::vector<AudioFrame> corner = cruise;   // same, with all four tyres working at rho 0.8
+    for (auto& f : corner) for (int i = 0; i < 4; i++) { f.rho[i] = 0.8f; f.slipSpeed[i] = 2.8f; f.alphaDeg[i] = 5.6f; }
+    auto last4s = [&](size_t t0, size_t) { return t0 >= 10000; };
+    for (int k = 0; k < 2; k++) {
+        const char* dir = k ? snd.c_str() : nullptr; const char* tag = k ? "data/sounds" : "synth";
+        char nm[96];
+        snprintf(nm, sizeof nm, "flat 150 km/h cruise [%s]", tag); PrintNoise(nm, MeasureNoise(cruise, dir, last4s));
+        snprintf(nm, sizeof nm, "flat 150 km/h, all tyres rho 0.8 [%s]", tag); PrintNoise(nm, MeasureNoise(corner, dir, last4s));
+    }
+    // Bathurst autopilot (what -test plays): real road texture, kerbs, corners
+    Track tr; std::string err;
+    if (!LoadTrack(DataDir() + "tracks\\bathurst\\", tr, err)) { printf("  (bathurst not loaded: %s)\n", err.c_str()); return; }
+    std::vector<AudioFrame> lap;
+    {
+        Car c; c.Init(CarParams(), &tr); c.Reset(tr.startPos, tr.startYaw);
+        Autopilot ap; ap.Build(tr, c);
+        AudioFrame f;
+        for (int i = 0; i < 110000; i++) { CarInput ci = ap.Drive(c, CarInput()); c.Step(ci, DT); AudioFrameFromCar(c, ci.throttle, f); lap.push_back(f); }
+    }
+    auto win = [&](size_t t0, size_t t1, int mode) {
+        double v = 0, lat = 0, rho = 0; int k = 0;
+        for (size_t t = t0; t < t1 && t < lap.size(); t++, k++) {
+            v += lap[t].speed * 3.6; lat += std::fabs(lap[t].latG);
+            float m = 0; for (int i = 0; i < 4; i++) m = std::max(m, lap[t].rho[i]); rho += m;
+        }
+        if (!k) return false; v /= k; lat /= k; rho /= k;
+        if (mode == 0) return t0 > 3000;
+        if (mode == 1) return v > 135 && v < 165 && lat < 0.3;
+        return rho > 0.6 && rho < 1.0 && v > 60;
+    };
+    for (int k = 0; k < 2; k++) {
+        const char* dir = k ? snd.c_str() : nullptr; const char* tag = k ? "data/sounds" : "synth";
+        char nm[96];
+        snprintf(nm, sizeof nm, "bathurst autopilot 110 s, all [%s]", tag); PrintNoise(nm, MeasureNoise(lap, dir, [&](size_t a, size_t b) { return win(a, b, 0); }));
+        snprintf(nm, sizeof nm, "bathurst cruise 135-165 km/h, <0.3 g [%s]", tag); PrintNoise(nm, MeasureNoise(lap, dir, [&](size_t a, size_t b) { return win(a, b, 1); }));
+        snprintf(nm, sizeof nm, "bathurst mid-corner rho 0.6-1.0 [%s]", tag); PrintNoise(nm, MeasureNoise(lap, dir, [&](size_t a, size_t b) { return win(a, b, 2); }));
+    }
+    // knock / thump trigger rate on the real road (sparse impulses must be rare)
+    int jumps = 0; std::vector<float> prev(4, 0.f);
+    for (auto& f : lap) for (int i = 0; i < 4; i++) { if (f.bumpPeak[i] > 0.18f && f.bumpPeak[i] > prev[i] * 1.25f + 0.05f) jumps++; prev[i] = std::max(f.bumpPeak[i], prev[i] * 0.98f); }
+    printf("  bathurst: bumpPeak jumps that would trigger a knock (old rule): %d in 110 s\n", jumps);
+}
+
+// The real (sparse) recorded set in data/sounds: continuity across rpm with gaps, on/off fallback,
+// recorded pop one-shots. Only runs when data/sounds/engine exists.
+static void RealSetChecks() {
+    const std::string snd = DataDir() + "sounds\\";
+    std::error_code ec;
+    if (!std::filesystem::is_directory(snd + "engine", ec)) { printf("\n(no data/sounds/engine: real-set checks skipped)\n"); return; }
+    printf("\n== Real recorded set (data/sounds) ==\n");
+    Bus probe; probe.Init(1, 0, 0, snd.c_str());
+    int nFiles = Audio::OfflineStats(probe.s, false).samplesLoaded; probe.Done();
+    int nWav = 0, nPop = 0;
+    for (auto& e : std::filesystem::directory_iterator(snd + "engine", ec)) {
+        std::string n = e.path().filename().string();
+        if ((n.rfind("on_", 0) == 0 || n.rfind("off_", 0) == 0) && e.path().extension() == ".wav") nWav++;
+    }
+    for (auto& e : std::filesystem::directory_iterator(snd + "engine\\pops", ec)) nPop += e.path().extension() == ".wav";
+    printf("  loaded %d files (expected %d on_/off_ loops + %d pops; preview_sweep.wav, report.txt ignored) -> %s\n", nFiles, nWav, nPop,
+           nFiles == nWav + nPop ? "PASS" : "FAIL");
+    // the loops' own texture at steady rpm (no crossfade involved): 50 ms level wander + impulsiveness
+    printf("  steady holds (each loop alone, 1.5 s): 50 ms level range / max step, engine-bus kurtosis of d/dt (3 = smooth noise)\n");
+    double steadyStep[2] = {0, 0};
+    for (int over = 0; over < 2; over++) for (double r : {3500.0, 6000.0, 7000.0, 7400.0}) {
+        Bus b; b.Init(1, 0, 0, snd.c_str());
+        AudioFrame f = BaseFrame(); f.rpm = (float)r;
+        if (over) { f.throttle = f.pedal = 0; f.engineTorque = -60; } else { f.throttle = f.pedal = 1; f.engineTorque = 600; }
+        size_t q = Hold(b, f, 1.5) + 9600, e = b.pcm.size() / 2;
+        double lo = 1e9, hi = -1e9, step = 0, prev = 0, d2 = 0, d4 = 0;
+        for (size_t w = q; w + 2400 <= e; w += 2400) { double d = Db(Rms(b.pcm, w, w + 2400)); lo = std::min(lo, d); hi = std::max(hi, d); if (w > q) step = std::max(step, std::fabs(d - prev)); prev = d; }
+        for (size_t i = q + 1; i < e; i++) { double x = 0.5 * (b.pcm[2 * i] + b.pcm[2 * i + 1]) - 0.5 * (b.pcm[2 * i - 2] + b.pcm[2 * i - 1]); d2 += x * x; d4 += x * x * x * x; }
+        d2 /= (double)(e - q); d4 /= (double)(e - q);
+        steadyStep[over] = std::max(steadyStep[over], step);
+        printf("    %s %4.0f rpm: range %4.1f dB, max step %4.1f dB, kurt d/dt %5.1f\n", over ? "overrun  " : "full load", r, hi - lo, step, d4 / (d2 * d2));
+        b.Done();
+    }
+    // rpm sweeps at full load and on overrun: no level bumps / clicks across loop gaps and set fallbacks
+    for (int over = 0; over < 2; over++) {
+        Bus b; b.Init(1, 0, 0, snd.c_str());
+        AudioFrame f = BaseFrame(); f.rpm = 1800;
+        if (over) { f.throttle = f.pedal = 0; f.engineTorque = -60; } else { f.throttle = f.pedal = 1; f.engineTorque = 600; }
+        Hold(b, f, 0.3);
+        size_t s0 = b.pcm.size() / 2;
+        for (int k = 0; k < 10000; k++) { f.rpm = (float)(1800 + 5600 * k / 10000.0); b.Render(f, SPT); }
+        size_t s1 = b.pcm.size() / 2;
+        double lo = 1e9, hi = -1e9, step = 0, prev = 0, maxD = 0;
+        for (size_t w = s0; w + 2400 <= s1; w += 2400) {
+            double d = Db(Rms(b.pcm, w, w + 2400)); lo = std::min(lo, d); hi = std::max(hi, d);
+            if (w > s0) step = std::max(step, std::fabs(d - prev));
+            if (getenv("SWEEP_DIAG") && w > s0 && std::fabs(d - prev) > 1.5) printf("      step %+.1f dB at %.0f rpm\n", d - prev, 1800 + 5600.0 * (w - s0) / (s1 - s0));
+            prev = d;
+        }
+        for (size_t i = 2 * s0 + 2; i < 2 * s1; i++) maxD = std::max(maxD, (double)std::fabs(b.pcm[i] - b.pcm[i - 2]));
+        double rmsAll = Rms(b.pcm, s0, s1);
+        // the crossfade must not add jumps beyond the loops' own steady wander (+1.5 dB)
+        printf("  %s sweep 1800->7400 rpm: 50 ms level range %.1f dB (%.1f..%.1f dBFS), max step %.2f dB vs loops' own steady max step %.1f dB, max sample delta %.1fx RMS -> %s\n",
+               over ? "overrun" : "full-load", hi - lo, lo, hi, step, steadyStep[over], maxD / rmsAll, step <= steadyStep[over] + 1.5 ? "PASS" : "FAIL");
+        b.Done();
+    }
+    // on/off blend at a covered rpm (2500: both sets) and an uncovered one (6000: only on-loops exist)
+    for (double r : {2500.0, 6000.0}) {
+        Bus b; b.Init(1, 0, 0, snd.c_str());
+        printf("  %4.0f rpm level vs load:", r);
+        double prevDb = 0;
+        for (double L : {0.0, 0.25, 0.5, 0.75, 1.0}) {
+            AudioFrame f = BaseFrame(); f.rpm = (float)r; f.throttle = f.pedal = (float)L; f.engineTorque = (float)(L > 0 ? L * 600 : -60);
+            size_t q = Hold(b, f, 0.5); double d = Db(Rms(b.pcm, q + 9600, q + 24000));
+            printf(" %.2f:%.1f", L, d); prevDb = d;
+        }
+        printf(" dBFS\n");
+        (void)prevDb;
+        b.Done();
+    }
+    // lift at high rpm: recorded pop one-shots replace the procedural ones; rate-limited, level-matched
+    for (int k = 0; k < 2; k++) {
+        Bus b; b.Init(1, 0, 0, k ? snd.c_str() : nullptr);
+        AudioFrame f = BaseFrame(); f.rpm = 6800; f.throttle = f.pedal = 1; f.engineTorque = 600; f.boost = 1;
+        Hold(b, f, 0.5);
+        f.throttle = f.pedal = 0; f.engineTorque = -65;
+        Audio::OfflineStats(b.s, true);
+        size_t q = Hold(b, f, 3.0);
+        uint64_t fired = Audio::OfflineStats(b.s, false).popsFired;
+        std::vector<double> env;   // 1 ms RMS envelope of the engine bus
+        for (size_t t = q; t + 48 <= b.pcm.size() / 2; t += 48) env.push_back(Rms(b.pcm, t, t + 48));
+        int onsets = 0; double minGap = 1e9; int last = -100000;
+        for (size_t i = 5; i < env.size(); i++) {
+            double base = 0; for (size_t j = i - 5; j < i; j++) base = std::max(base, env[j]);
+            if (env[i] > 2.0 * base + 1e-4 && (int)i - last > 20) { if (last >= 0) minGap = std::min(minGap, (double)((int)i - last)); last = (int)i; onsets++; }
+        }
+        printf("  lift at 6800 rpm, 3 s overrun [%s]: pops fired %llu (rate-limited >= 120 ms apart with recordings), engine peak %.1f dBFS, RMS %.1f dBFS (crest %.1f dB), envelope onsets %d\n",
+               k ? "recorded engine + pops" : "synth engine + procedural pops", (unsigned long long)fired, Db(Peak(b.pcm, q, b.pcm.size() / 2)),
+               Db(Rms(b.pcm, q, b.pcm.size() / 2)), Db(Peak(b.pcm, q, b.pcm.size() / 2)) - Db(Rms(b.pcm, q, b.pcm.size() / 2)), onsets);
+        (void)minGap;
+        b.Done();
+    }
+}
+
+static int DeviceTest() {
+    Audio a;
+    a.Shutdown();                         // before Init: must be safe
+    AudioSettings s; s.master = 0;        // silent
+    a.SetSettings(s);
+    AudioFrame f; f.rpm = 1500; f.idleRpm = 1500;
+    a.Push(f);
+    bool ok = a.Init();
+    printf("device: Init() -> %s (Running %d)\n", ok ? "opened default playback device" : "no device / failed (staying silent)", (int)a.Running());
+    for (int i = 0; i < 500; i++) { a.Push(f); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+    a.Shutdown(); a.Shutdown();
+    printf("device: Shutdown twice OK\n");
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    std::string wav = "build\\audio_test.wav";
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-device")) return DeviceTest();
+        if (!strcmp(argv[i], "-noise")) { NoiseChecks(); RealSetChecks(); return 0; }
+        if (!strcmp(argv[i], "-wav") && i + 1 < argc) wav = argv[++i];
+    }
+    printf("APEXSIM audio test - procedural synth, %d Hz stereo, 48 samples per 1 ms physics tick\n", FS);
+    Session S;
+    Drive(S);
+    double audioSec = (double)S.mix.pcm.size() / 2 / FS;
+    printf("\n== Scripted drive (real car physics), %.1f s ==\n", audioSec);
+    printf("  %-38s %5s | mix peak  RMS   | eng RMS tyre RMS amb RMS | clip pre/post NaN | notes\n", "segment", "dur");
+    for (auto& g : S.segs) {
+        if (g.f1 <= g.f0) continue;
+        double rmin = 1e9, rmax = 0, rho = 0; int abs = 0, lim = 0, n = 0;
+        for (size_t t = g.t0; t < g.t1; t++) { auto& L = S.log[t]; rmin = std::min(rmin, (double)L.rpm); rmax = std::max(rmax, (double)L.rpm); rho = std::max(rho, (double)L.rhoMax); abs += L.abs; lim += L.lim; n++; }
+        printf("  %-38s %5.2f | %5.1f %6.1f | %6.1f  %6.1f  %6.1f | %4llu/%llu %llu | rpm %4.0f-%4.0f, rho max %.2f, ABS %2.0f%%, limiter %2.0f%%, %3.0f->%3.0f km/h\n",
+               g.name.c_str(), (g.f1 - g.f0) / (double)FS, Db(Peak(S.mix.pcm, g.f0, g.f1)), Db(Rms(S.mix.pcm, g.f0, g.f1)),
+               Db(Rms(S.eng.pcm, g.f0, g.f1)), Db(Rms(S.tyr.pcm, g.f0, g.f1)), Db(Rms(S.amb.pcm, g.f0, g.f1)),
+               (unsigned long long)g.st.clipPre, (unsigned long long)g.st.clipPost, (unsigned long long)g.st.nanCount,
+               rmin, rmax, rho, 100.0 * abs / std::max(1, n), 100.0 * lim / std::max(1, n), S.log[g.t0].kmh, S.log[g.t1 - 1].kmh);
+    }
+    // skidpad: tyre level vs rho from the real car (100 ms windows)
+    for (auto& g : S.segs) if (g.name.rfind("skidpad", 0) == 0) {
+        printf("  skidpad tyre bus vs real rho (0.1 s windows, every ~1 s):\n");
+        for (size_t t = g.t0; t + 100 <= g.t1; t += 1000) {
+            double rho = 0; for (size_t k = t; k < t + 100; k++) rho += S.log[k].rhoMax; rho /= 100;
+            printf("    t %5.1f s  rho %.2f  tyre RMS %6.1f dBFS\n", (t - g.t0) / 1000.0, rho, Db(Rms(S.tyr.pcm, t * SPT, (t + 100) * SPT)));
+        }
+        size_t t = g.t1 - 100; double rho = 0; for (size_t k = t; k < g.t1; k++) rho += S.log[k].rhoMax; rho /= 100;
+        printf("    end        rho %.2f  tyre RMS %6.1f dBFS\n", rho, Db(Rms(S.tyr.pcm, t * SPT, g.t1 * SPT)));
+    }
+    // paused fade: last 0.3 s of the pause segment
+    for (auto& g : S.segs) if (g.name.rfind("paused", 0) == 0) {
+        size_t a = g.f1 - 14400;
+        printf("  paused, last 0.3 s: engine %.1f dBFS, tyres %.1f dBFS, ambient %.1f dBFS\n", Db(Rms(S.eng.pcm, a, g.f1)), Db(Rms(S.tyr.pcm, a, g.f1)), Db(Rms(S.amb.pcm, a, g.f1)));
+    }
+    double rtf = S.renderSec / audioSec;
+    printf("  perf (full mix synth): %.3f s CPU for %.1f s audio -> %.2f%% of one core (realtime factor %.0fx)\n", S.renderSec, audioSec, rtf * 100, 1 / rtf);
+    S.mix.Done(); S.tyr.Done(); S.amb.Done();
+    printf("  totals: mix NaN %llu, clip after limiter %llu\n", (unsigned long long)S.mix.nan, (unsigned long long)S.mix.clipPost);
+    if (WriteWav(wav.c_str(), S.mix.pcm)) printf("  wrote %s\n", wav.c_str()); else printf("  could not write %s\n", wav.c_str());
+
+    EngineOrders(S);
+    S.eng.Done();
+    TyreChecks();
+    AmbientChecks();
+    Robustness();
+    SampleChecks();
+    NoiseChecks();
+    RealSetChecks();
+    return 0;
+}

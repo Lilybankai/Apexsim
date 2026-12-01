@@ -3,10 +3,17 @@
 #include <cstdio>
 #include <cmath>
 #include <string>
+#include <windows.h>
 #include "../src/physics/car.h"
+#include "../src/sim/autopilot.h"
+#include "../src/ffb/ffb.h"
+#include "../src/core/ini.h"
 
 static const double DT = 0.001;
 static CarParams gP;
+static std::string gTrace; // physics_test.exe -trace <test>: print a time series for that test
+static std::string gLapTrack; static int gLaps = 3;  // -lap <track>: only run headless autopilot laps of data/tracks/<track>
+static double gBrakePedal = 1; // -pedal x: brake trace with a partial pedal and ABS off (passive pitch response)
 
 struct Driver {
     // simple helpers
@@ -21,7 +28,8 @@ static void AutoShift(Car& c, CarInput& in) {
     else if (c.gear > 1 && c.tel.rpm < 3800) { in.shiftDown = true; hold = 150; }
 }
 
-static Car NewCar() { Car c; c.Init(gP, nullptr); c.Reset({0, 0, 0}, 0); return c; }
+// manoeuvre tests run on tyres in their window (the warm-up itself is tested separately)
+static Car NewCar() { Car c; c.Init(gP, nullptr); c.Reset({0, 0, 0}, 0); c.SetTyreTemps(gP.front.tyre.optTemp); return c; }
 
 static void TestStandstill() {
     Car c = NewCar();
@@ -50,6 +58,9 @@ static void TestAccel() {
         AutoShift(c, in);
         c.Step(in, DT); t += DT;
         double v = Driver::Kmh(c);
+        if (gTrace == "accel" && i % 50 == 0 && t < 5)
+            printf("  t=%.2f v=%.1f g=%d rpm=%.0f long=%.2f kRL=%.3f kRR=%.3f tc=%.2f boost=%.2f Te=%.0f fzR=%.0f\n", t, v, c.gear, c.tel.rpm, c.tel.longG,
+                   c.w[RL].kappa, c.w[RR].kappa, c.tel.tcCut, c.tel.boost, c.tel.engineTorque, c.w[RL].fz + c.w[RR].fz);
         if (t100 < 0 && v >= 100) t100 = t;
         if (t200 < 0 && v >= 200) t200 = t;
         vmax = std::max(vmax, v);
@@ -70,7 +81,8 @@ static void TestBraking() {
     Car c = NewCar();
     Accelerate(c, 200);
     CarInput in; in.brake = 1;
-    double peak = 0, dist = 0, t = 0; double v0 = Driver::Kmh(c);
+    if (gTrace == "brake") { in.brake = gBrakePedal; if (gBrakePedal < 1) c.SetAssists(0, 4); }
+    double peak = 0, peak100 = 0, avg100 = 0, dist = 0, t = 0; double v0 = Driver::Kmh(c);
     int absTicks = 0, ticks = 0;
     double g150 = 0, g80 = 0;
     while (Driver::Kmh(c) > 1 && t < 15) {
@@ -78,13 +90,19 @@ static void TestBraking() {
         AutoShift(c, in);
         c.Step(in, DT); t += DT; dist += Dot(c.vel, c.Fwd()) * DT;
         double v = Driver::Kmh(c);
+        if (gTrace == "brake" && ticks % 20 == 0)
+            printf("  t=%.3f v=%.1f long=%.2f y=%.1fmm vy=%.3f trF=%.1f trR=%.1f pitch=%.2fdeg kF=%.3f kR=%.3f absF=%.2f absR=%.2f fzF=%.0f fzR=%.0f fxF=%.0f fxR=%.0f\n", t, v, c.tel.longG,
+                   c.pos.y * 1000, c.vel.y, c.w[FL].travel * 1000, c.w[RL].travel * 1000,
+                   std::asin(Clamp(c.Fwd().y, -1.0, 1.0)) / kDeg, c.w[FL].kappa, c.w[RL].kappa, c.w[FL].absMul, c.w[RL].absMul,
+                   c.w[FL].fz + c.w[FR].fz, c.w[RL].fz + c.w[RR].fz, c.w[FL].fx + c.w[FR].fx, c.w[RL].fx + c.w[RR].fx);
         peak = std::max(peak, -c.tel.longG);
+        avg100 += (-c.tel.longG - avg100) * DT / 0.1; peak100 = std::max(peak100, avg100); // ~10 Hz logger view
         if (v < 150 && g150 == 0) g150 = -c.tel.longG;
         if (v < 80 && g80 == 0) g80 = -c.tel.longG;
         absTicks += c.tel.absActive; ticks++;
     }
-    printf("[braking %.0f-0, ABS %d] peak %.2f g (target 1.9-2.2), at 150 %.2f g, at 80 %.2f g, distance %.1f m, ABS active %.0f%% -> %s\n",
-           v0, gP.absLevel, peak, g150, g80, dist, 100.0 * absTicks / std::max(1, ticks), (peak > 1.8 && peak < 2.4) ? "PASS" : "CHECK");
+    printf("[braking %.0f-0, ABS %d] peak %.2f g (%.2f g at 10 Hz; target 1.9-2.2), at 150 %.2f g, at 80 %.2f g, distance %.1f m, ABS active %.0f%% -> %s\n",
+           v0, gP.absLevel, peak, peak100, g150, g80, dist, 100.0 * absTicks / std::max(1, ticks), (peak100 > 1.8 && peak100 < 2.4) ? "PASS" : "CHECK");
 }
 
 // Constant-speed steering ramp: find peak lateral g.
@@ -221,9 +239,301 @@ static void TestWalls() {
     printf("[walls] %d/%d impacts contained (never behind the wall, no launch) -> %s\n", n - fails, n, fails ? "FAIL" : "PASS");
 }
 
+// ---------------------------------------------------------------------------------------------
+// Feel / catchability tests (M3)
+// ---------------------------------------------------------------------------------------------
+static double Beta(const Car& c) { return std::atan2(Dot(c.vel, c.Right()), std::max(1.0, Dot(c.vel, c.Fwd()))) / kDeg; }
+static double Yaw(const Car& c) { return Dot(c.angVel, c.Up()) / kDeg; }
+static double RearRho(const Car& c) { return std::max(c.w[RL].rho, c.w[RR].rho); }
+
+// Hold a steady right-hand corner at `kmh` with a steering ramp up to `steer` and a speed PI on the
+// throttle (part throttle, like a mid-corner balance), for `secs`.
+static void SteadyCorner(Car& c, double kmh, double steer, double secs) {
+    CarInput in; double integ = 0;
+    for (int i = 0; i < (int)(secs / DT); i++) {
+        double err = kmh - Driver::Kmh(c); integ = Clamp(integ + err * DT, -5.0, 5.0);
+        in.throttle = Clamp(0.3 + err * 0.15 + integ * 0.4, 0.0, 1.0); in.brake = 0;
+        in.steer = std::min(steer, in.steer + DT * 0.15);
+        AutoShift(c, in); c.Step(in, DT);
+    }
+}
+
+// (a) Power oversteer on corner exit: steady 2nd-gear corner at ~1.1 g, then full throttle.
+//  open loop: steering held, nobody reacts -> how fast does it get away (yaw accel, time from rear
+//             slip onset to 10 deg / 20 deg body slip)?
+//  driver:    a modest driver reacts 0.20 s after the rear lets go: counter-steers with the slide and
+//             eases to half throttle -> is it caught (max body slip, back under 5 deg)?
+static void TestPowerOversteer(int tc) {
+    for (int mode = 0; mode < 2; mode++) {
+        Car c = NewCar(); c.SetAssists(gP.absLevel, tc);
+        Accelerate(c, 110);                                 // into 2nd gear, then settle at 85 km/h
+        const double steer0 = 0.22;
+        SteadyCorner(c, 85, steer0, 5.0);
+        double lat0 = c.tel.latG, beta0 = Beta(c), yaw0 = Yaw(c);
+        CarInput in; in.steer = steer0;
+        double t = 0, tOnset = -1, t10 = -1, t20 = -1, maxBeta = 0, maxYawAcc = 0, prevYaw = yaw0, tReact = -1, tBack = -1;
+        double yawF = yaw0;
+        for (int i = 0; i < 6000; i++) {
+            in.throttle = 1;
+            if (mode == 1 && tReact >= 0 && t >= tReact) { // driver: counter-steer with the slide, ease the throttle
+                double b = Beta(c);
+                in.steer = Clamp(steer0 * 0.5 + 0.05 * b - 0.004 * (Yaw(c) - 15), -1.0, 1.0);
+                in.throttle = Clamp(0.5 - 0.04 * (std::fabs(b) - 5), 0.2, 0.6);
+            }
+            AutoShift(c, in); c.Step(in, DT); t += DT;
+            if (gTrace == "po" && mode == 0 && i % 50 == 0)
+                printf("  t=%.2f beta=%.1f yaw=%.1f kRL=%.3f kRR=%.3f aRL=%.1f aRR=%.1f rhoR=%.2f tc=%.2f gear=%d rpm=%.0f tq=%.1f\n", t, Beta(c), Yaw(c),
+                       c.w[RL].kappa, c.w[RR].kappa, c.w[RL].alphaDeg, c.w[RR].alphaDeg, RearRho(c), c.tel.tcCut, c.gear, c.tel.rpm, c.tel.steerTorqueNm);
+            double b = std::fabs(Beta(c));
+            yawF += (Yaw(c) - yawF) * 0.1;                     // 10 ms smoothing for the derivative
+            maxYawAcc = std::max(maxYawAcc, (yawF - prevYaw) / DT); prevYaw = yawF;
+            if (tOnset < 0 && RearRho(c) > 1.0) { tOnset = t; tReact = t + 0.20; }
+            if (t10 < 0 && b > 10) t10 = t;
+            if (t20 < 0 && b > 20) t20 = t;
+            maxBeta = std::max(maxBeta, b);
+            if (mode == 1 && tReact >= 0 && t > tReact + 0.3 && tBack < 0 && b < 5 && std::fabs(Yaw(c)) < 40) tBack = t;
+        }
+        if (mode == 0)
+            printf("[power oversteer TC%d, open loop] %.0f km/h %.2f g corner (beta %.1f, yaw %.1f deg/s) -> full throttle: rear slip onset at %.2f s, "
+                   "beta 10 deg %+.2f s / 20 deg %+.2f s after onset, peak yaw accel %.0f deg/s^2, max beta %.0f deg -> %s\n",
+                   tc, 85.0, lat0, beta0, yaw0, tOnset, t10 >= 0 ? t10 - tOnset : -1.0, t20 >= 0 ? t20 - tOnset : -1.0, maxYawAcc, maxBeta,
+                   tc ? (maxBeta < 8 ? "PASS (TC holds it)" : "CHECK") : (tOnset < 0 || t10 < 0 || t10 - tOnset > 0.45 ? "PASS (progressive)" : "CHECK (snappy)"));
+        else
+            printf("[power oversteer TC%d, driver reacts after 0.20 s] max beta %.1f deg, back under 5 deg at %+.2f s after onset -> %s\n",
+                   tc, maxBeta, tBack >= 0 && tOnset >= 0 ? tBack - tOnset : -1.0, (maxBeta < 30 && (tBack >= 0 || maxBeta < 5)) ? "PASS (caught)" : "CHECK (spun)");
+    }
+}
+
+// (b) Trail braking: turn in at 150 km/h with and without 40 % brake held into the corner.
+static void TestTrailBrake() {
+    double yawPk[2], betaPk[2], latPk[2];
+    for (int mode = 0; mode < 2; mode++) {
+        Car c = NewCar(); Accelerate(c, 150);
+        CarInput in; double t = 0; yawPk[mode] = betaPk[mode] = latPk[mode] = 0;
+        for (int i = 0; i < 1500; i++) {
+            in.throttle = 0; in.brake = mode ? (t < 1.2 ? 0.4 : 0.0) : 0.0;
+            in.steer = std::min(0.11, t * 0.25);
+            AutoShift(c, in); c.Step(in, DT); t += DT;
+            if (t < 1.2) { yawPk[mode] = std::max(yawPk[mode], Yaw(c)); betaPk[mode] = std::max(betaPk[mode], std::fabs(Beta(c))); latPk[mode] = std::max(latPk[mode], std::fabs(c.tel.latG)); }
+        }
+    }
+    printf("[trail braking 150 km/h, 22 deg wheel] peak yaw %.1f deg/s lifted vs %.1f deg/s on 40%% brake (+%.0f%%), max beta %.1f vs %.1f deg -> %s\n",
+           yawPk[0], yawPk[1], (yawPk[1] / std::max(1e-6, yawPk[0]) - 1) * 100, betaPk[0], betaPk[1],
+           (yawPk[1] > yawPk[0] * 1.02 && betaPk[1] < 10) ? "PASS (rotates, stays catchable)" : "CHECK");
+}
+
+// Straight test road (4 km up +z, return leg far away) with an optional crest and optional kerbs.
+static Track MakeStraight(double crestH, double crestL, double kerbW, double kerbH) {
+    Track tr; tr.name = "straight";
+    std::vector<V3> c;
+    for (double z = -1000; z < 3500; z += 2) c.push_back({0, crestH * std::exp(-std::pow((z - 1500) / std::max(1.0, crestL), 2)), z});
+    for (double x = 0; x < 800; x += 2) c.push_back({x, 0, 3500});
+    for (double z = 3500; z > -1000; z -= 2) c.push_back({800, 0, z});
+    for (double x = 800; x > 0; x -= 2) c.push_back({x, 0, -1000});
+    for (auto& p : c) {
+        TrackPoint q{p, 7.0, 0, kerbW, kerbW, 0, {}, {}}; q.surfL = q.surfR = SURF_GRASS; q.kerbH = kerbH;
+        tr.pts.push_back(q);
+    }
+    tr.Finalize();
+    return tr;
+}
+
+// (c) High-speed stability: 260 km/h over a crest (~0.4 g unload) with a small steering input (a kink),
+//     once flat out and once lifting at the crest. Must not step out.
+static void TestCrest() {
+    static Track tr = MakeStraight(3.0, 90.0, 0, 0.025);
+    for (int lift = 0; lift < 2; lift++) {
+        Car c; c.Init(gP, &tr); c.Reset({0, 0, 0}, 0); c.SetTyreTemps(gP.front.tyre.optTemp);
+        double v0 = 260 / 3.6; c.vel = c.Fwd() * v0;
+        for (int k = 0; k < 4; k++) c.w[k].omega = v0 / (k < 2 ? gP.front.tyre.radius : gP.rear.tyre.radius);
+        c.gear = 6;
+        CarInput in; double maxBeta = 0, maxYaw = 0, minFzR = 1e9, z = 0;
+        for (int i = 0; i < 30000 && (z = c.pos.z) < 2000; i++) {
+            bool kink = z > 1380 && z < 1560;                 // ~2.5 s of 3 deg wheel through the crest
+            in.steer = kink ? 3.0 / (gP.wheelRotation / 2) : Clamp(-c.angVel.y * 0.3 - c.pos.x * 0.002, -0.05, 0.05);
+            in.throttle = lift && z > 1460 && z < 1560 ? 0.0 : 1.0;
+            AutoShift(c, in); c.Step(in, DT);
+            if (z > 1300 && z < 1800) {
+                maxBeta = std::max(maxBeta, std::fabs(Beta(c))); maxYaw = std::max(maxYaw, std::fabs(Yaw(c)));
+                minFzR = std::min(minFzR, c.w[RL].fz + c.w[RR].fz);
+            }
+        }
+        printf("[crest 260 km/h + 3 deg kink%s] max beta %.2f deg, max yaw %.1f deg/s, min rear load %.0f N, %.0f km/h after -> %s\n",
+               lift ? ", lift at the crest" : ", flat out", maxBeta, maxYaw, minFzR, Driver::Kmh(c), maxBeta < 2.0 ? "PASS (stable)" : "CHECK");
+    }
+}
+
+// (d) Kerbs: right-hand wheels along a kerb at speed (flat ridged kerb, then a sausage-type crown),
+//     path-following driver. Rideable = no launch, body barely rises, wheels keep contact, car tracks.
+static void TestKerbs() {
+    struct K { const char* name; double w, h, kmh; } ks[] = {{"flat 25 mm", 1.2, 0.025, 150}, {"flat 25 mm", 1.2, 0.025, 220},
+                                                             {"sausage 70 mm", 0.45, 0.07, 120}, {"sausage 70 mm", 0.45, 0.07, 180}};
+    int fails = 0;
+    for (auto& k : ks) {
+        Track tr = MakeStraight(0, 1, k.w, k.h);
+        Car c; c.Init(gP, &tr); c.Reset({0, 0, 0}, 0); c.SetTyreTemps(gP.front.tyre.optTemp);
+        double v0 = k.kmh / 3.6; c.vel = c.Fwd() * v0;
+        for (int j = 0; j < 4; j++) c.w[j].omega = v0 / (j < 2 ? gP.front.tyre.radius : gP.rear.tyre.radius);
+        c.gear = k.kmh > 170 ? 5 : 3;
+        const double tOn = 7.0 + k.w * 0.55 - gP.front.track / 2; // right wheels at ~55 % across the kerb
+        CarInput in; double y0 = c.pos.y, maxRise = 0, maxVy = 0, maxBeta = 0, maxAir = 0, air[4] = {}, maxRoll = 0, maxDev = 0, maxFz = 0;
+        int hint = -1; double tqLp = 0, tqVar = 0, re = 0, im = 0, tt = 0; int nT = 0;
+        for (int i = 0; i < 40000 && c.pos.z < 650; i++) {
+            GroundHit g = tr.Query(c.pos.x, c.pos.z, hint); hint = g.seg;
+            double tgt = c.pos.z > 80 && c.pos.z < 620 ? tOn : 0.0;
+            V3 f = c.Fwd(); double head = std::atan2(f.x, f.z);
+            in.steer = Clamp(-(g.t - tgt) * 0.02 - head * 1.2 - c.angVel.y * 0.05, -0.15, 0.15);
+            double err = k.kmh - Driver::Kmh(c); in.throttle = Clamp(0.4 + err * 0.1, 0.0, 1.0);
+            AutoShift(c, in); c.Step(in, DT);
+            if (c.pos.z > 250 && c.pos.z < 600) {
+                maxRise = std::max(maxRise, c.pos.y - y0); maxVy = std::max(maxVy, std::fabs(c.vel.y));
+                maxBeta = std::max(maxBeta, std::fabs(Beta(c))); maxDev = std::max(maxDev, std::fabs(g.t - tOn));
+                maxRoll = std::max(maxRoll, std::fabs(std::asin(Clamp(c.Right().y, -1.0, 1.0)) / kDeg));
+                for (int j = 0; j < 4; j++) { air[j] = c.w[j].contact ? 0 : air[j] + DT; maxAir = std::max(maxAir, air[j]); maxFz = std::max(maxFz, c.w[j].fz); }
+                // steering-torque texture: high-passed (> ~10 Hz), and how much of it sits at the ridge rhythm
+                tqLp += (c.tel.steerTorqueNm - tqLp) * 0.06; double x = c.tel.steerTorqueNm - tqLp;
+                tt += 2 * kPi * c.tel.speed / kKerbRidgePitch * DT; re += x * std::cos(tt); im += x * std::sin(tt); tqVar += x * x; nT++;
+            }
+        }
+        bool ok = maxRise < (k.h > 0.05 ? 0.06 : 0.03) && maxAir < (k.h > 0.05 ? 0.06 : 0.02) && maxBeta < 2.0 && maxDev < 0.6;
+        fails += !ok;
+        double rms = std::sqrt(tqVar / std::max(1, nT)), atRidge = nT ? 2 * (re * re + im * im) / ((double)nT * nT) / std::max(1e-12, tqVar / nT) : 0;
+        printf("  %-14s %3.0f km/h: body rise %.1f mm, |vy| %.2f m/s, roll %.2f deg, longest wheel airtime %.0f ms, peak tyre load %.0f N, max beta %.2f deg, line dev %.2f m; wheel torque texture %.2f Nm RMS, %.0f%% at the %.0f Hz ridge rhythm -> %s\n",
+               k.name, k.kmh, maxRise * 1000, maxVy, maxRoll, maxAir * 1000, maxFz, maxBeta, maxDev, rms, atRidge * 100, k.kmh / 3.6 / kKerbRidgePitch, ok ? "ok" : "CHECK");
+    }
+    printf("[kerbs] %s\n", fails ? "CHECK" : "PASS (rideable, no launches)");
+}
+
+// FFB: steering ramp at constant speed (100 km/h). Steering-wheel torque (physics) and the MyFFB-style
+// output stage vs front combined slip. The rim should build weight, peak BEFORE the front grip peak
+// (pneumatic trail collapsing) and drop ~10-25 % past it: the "going light" understeer cue.
+static void TestFfb() {
+    Car c = NewCar(); Accelerate(c, 100);
+    Ffb ffb; FfbSettings fs; fs.enabled = true;
+    CarInput in; double steer = 0, integ = 0;
+    double pkT = 0, pkRho = 0, pkFy = 0, pkFyRho = 0, tAtGripPk = 0, minAfter = 1e9;
+    double bins[12] = {}; int nb[12] = {};
+    double out = 0;
+    for (int i = 0; i < 40000; i++) {
+        double err = 100 - Driver::Kmh(c); integ = Clamp(integ + err * DT, -5.0, 5.0);
+        in.throttle = Clamp(0.3 + err * 0.15 + integ * 0.4, 0.0, 1.0);
+        steer += DT * 0.02; in.steer = steer;
+        AutoShift(c, in); c.Step(in, DT);
+        double damp; out = ffb.Tick(fs, c, steer * gP.wheelRotation / 2, 0, gP.wheelRotation, true, DT, &damp);
+        double rho = 0.5 * (c.w[FL].rho + c.w[FR].rho), T = std::fabs(c.tel.steerTorqueNm), fy = std::fabs(c.w[FL].fy + c.w[FR].fy);
+        int b = (int)(rho / 0.15); if (b < 12) { bins[b] += T; nb[b]++; }
+        if (T > pkT) { pkT = T; pkRho = rho; }
+        if (fy > pkFy) { pkFy = fy; pkFyRho = rho; tAtGripPk = T; }
+        if (rho > 1.15 && rho < 1.6) minAfter = std::min(minAfter, T);
+        if (rho > 1.7 || std::fabs(Beta(c)) > 12) break;
+    }
+    printf("[ffb skidpad ramp 100 km/h] wheel torque vs front rho: ");
+    for (int b = 0; b < 12; b++) if (nb[b]) printf("%.2f:%.1f ", (b + 0.5) * 0.15, bins[b] / nb[b]);
+    printf("Nm\n  torque peak %.1f Nm at rho %.2f; front grip peak at rho %.2f (torque there %.1f Nm, -%.0f%%); past the peak (rho 1.15-1.6) min %.1f Nm (-%.0f%%); FFB out %.2f -> %s\n",
+           pkT, pkRho, pkFyRho, tAtGripPk, (1 - tAtGripPk / pkT) * 100, minAfter, (1 - minAfter / pkT) * 100, out,
+           (pkRho < pkFyRho && (1 - minAfter / pkT) > 0.08 && (1 - minAfter / pkT) < 0.35) ? "PASS (goes light before the limit)" : "CHECK");
+}
+
+// FFB counter-steer cue: during a power slide (TC off, steering held) the rack torque must pull the rim
+// toward the slide (counter-steer direction = left in a right-hander).
+// Measured where it matters: once the slide is on (beta 5 / 10 / 15 deg), what does the rim do if the
+// driver relaxes their grip and the wheel comes back to centre? (copy of the car, steering at 0 for 40 ms)
+// It must keep pulling left, i.e. on toward counter-steer, not centre itself or push into the turn.
+static void TestFfbCounterSteer() {
+    Car c = NewCar(); c.SetAssists(gP.absLevel, 0); Accelerate(c, 110);
+    SteadyCorner(c, 85, 0.22, 5.0);
+    double tq0 = c.tel.steerTorqueNm; CarInput in; in.steer = 0.22; in.throttle = 1;
+    double at[3] = {5, 10, 15}, held[3] = {}, centred[3] = {}; int k = 0;
+    for (int i = 0; i < 3000 && k < 3; i++) {
+        AutoShift(c, in); c.Step(in, DT);
+        if (std::fabs(Beta(c)) > at[k]) {
+            held[k] = c.tel.steerTorqueNm;
+            Car c2 = c; CarInput in2 = in; in2.steer = 0;
+            for (int j = 0; j < 40; j++) c2.Step(in2, DT);
+            centred[k++] = c2.tel.steerTorqueNm;
+        }
+    }
+    printf("[ffb counter-steer] corner %+.1f Nm (+ = pushes right). Sliding at beta 5/10/15 deg: lock held %+.1f/%+.1f/%+.1f Nm, wheel centred %+.1f/%+.1f/%+.1f Nm -> %s\n",
+           tq0, held[0], held[1], held[2], centred[0], centred[1], centred[2],
+           (k == 3 && centred[0] < -2 && centred[1] < -2 && centred[2] < -2) ? "PASS (rim pulls into the counter-steer)" : "CHECK");
+}
+
+// Tyre warm-up: cold (35 C) car, repeated 1.4 g corners + straights; grip factor over "laps".
+static void TestThermal() {
+    Car c; c.Init(gP, nullptr); c.Reset({0, 0, 0}, 0); c.SetTyreTemps(35);
+    printf("[tyre thermal] cold %.3f grip", c.w[FL].gripT);
+    Accelerate(c, 140);
+    for (int lap = 1; lap <= 4; lap++) {
+        // a "lap": 100 s alternating 4 s of hard cornering and 6 s of straight at ~200 km/h
+        for (int seg = 0; seg < 10; seg++) { SteadyCorner(c, 140, 0.12, 4.0); CarInput in; in.steer = 0;
+            for (int i = 0; i < 6000; i++) { in.throttle = Driver::Kmh(c) < 200 ? 1 : 0.3; in.steer = Clamp(-c.angVel.y * 0.5, -0.1, 0.1); AutoShift(c, in); c.Step(in, DT); } }
+        printf(" | lap %d: FL %.0f/%.0f C %.2f bar x%.3f, RL %.0f/%.0f C x%.3f", lap, c.w[FL].tempSurf, c.w[FL].tempCore, c.w[FL].pressure, c.w[FL].gripT,
+               c.w[RL].tempSurf, c.w[RL].tempCore, c.w[RL].gripT);
+    }
+    printf("\n");
+}
+
+// Headless autopilot laps of a real track (same Autopilot and recovery rules as APEXSIM -autodrive, no
+// window, runs ~20x real time): lap times, wall hits, resets, physics cost per tick.
+static void TestLap(const std::string& trackName, int laps) {
+    static Track tr; std::string err;
+    if (!LoadTrack(DataDir() + "tracks\\" + trackName + "\\", tr, err)) { printf("[lap] %s\n", err.c_str()); return; }
+    Car c; c.Init(gP, &tr); c.Reset(tr.startPos, tr.startYaw);
+    Autopilot ap; ap.Build(tr, c);
+    double t = 0, lapStart = 0, lastS = -1, stuck = 0, progS = 0, progT = 0, cost = 0;
+    bool halfway = false; int done = 0, resets = 0, wallsAtLap = 0;
+    double best = 0; std::vector<double> times;
+    LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
+    while (done < laps && t < 200.0 * laps) {
+        CarInput in = ap.Drive(c, CarInput{});
+        QueryPerformanceCounter(&a); c.Step(in, DT); QueryPerformanceCounter(&b);
+        cost += double(b.QuadPart - a.QuadPart) / f.QuadPart; t += DT;
+        GroundHit g = tr.Query(c.pos.x, c.pos.z, c.w[0].hint);
+        static int hitsSeen = 0;
+        if (c.tel.wallHits != hitsSeen) {
+            hitsSeen = c.tel.wallHits;
+            if (gTrace == "lap") printf("    wall hit at s=%.0f t=%+.1f, %.0f km/h, normal %.0f km/h, target %.0f km/h\n", g.s, g.t, c.tel.speed * 3.6, c.tel.lastImpact * 3.6, ap.target * 3.6);
+        }
+        // recovery (as the sim): flipped, stuck or no progress -> back onto the centreline
+        stuck = c.tel.speed < 2 && t - lapStart > 8 ? stuck + DT : 0;
+        double dsP = std::remainder(g.s - progS, tr.length);
+        if (dsP > 15 || dsP < -15) { progS = g.s; progT = t; }
+        if (c.Up().y < 0.3 || stuck > 3 || t - progT > 8) {
+            V3 fw; V3 p = tr.At(g.s, 0, &fw); c.Reset(p, std::atan2(fw.x, fw.z)); resets++; progT = t;
+        }
+        if (lastS >= 0) {
+            if (g.s > tr.length * 0.45 && g.s < tr.length * 0.55) halfway = true;
+            if (lastS > tr.length - 60 && g.s < 60) {
+                if (halfway) {
+                    double lap = t - lapStart; times.push_back(lap); done++;
+                    printf("  lap %d: %d:%06.3f  wall hits %d  resets %d  tyres surf/core/carcass FL %.0f/%.0f/%.0f RR %.0f/%.0f/%.0f C, %.2f/%.2f bar, grip x%.3f/%.3f\n",
+                           done, (int)(lap / 60), lap - 60 * (int)(lap / 60), c.tel.wallHits - wallsAtLap, resets,
+                           c.w[FL].tempSurf, c.w[FL].tempCore, c.w[FL].tempCarcass, c.w[RR].tempSurf, c.w[RR].tempCore, c.w[RR].tempCarcass,
+                           c.w[FL].pressure, c.w[RR].pressure, c.w[FL].gripT, c.w[RR].gripT);
+                    wallsAtLap = c.tel.wallHits;
+                    if (done > 1 && (best == 0 || lap < best)) best = lap;
+                }
+                lapStart = t; halfway = false;
+            }
+        }
+        lastS = g.s;
+    }
+    printf("[lap %s] best flying lap %d:%06.3f (real GT3 2:01-2:05), predicted %.2f s at the autopilot margin, %.2f s at full grip, air %.2f kg/m3, wall hits %d, resets %d, physics %.3f ms/tick\n",
+           trackName.c_str(), (int)(best / 60), best - 60 * (int)(best / 60), ap.predictedLap, ap.predictedFullLap, c.AirDensity(), c.tel.wallHits, resets, cost / (t / DT) * 1000);
+    if (gTrace == "lap") ap.DumpProfile("lap_profile.csv");
+}
+
 int main(int argc, char** argv) {
-    if (argc > 1) gP.Load(argv[1]);
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "-trace" && i + 1 < argc) gTrace = argv[++i];
+        else if (a == "-pedal" && i + 1 < argc) gBrakePedal = atof(argv[++i]);
+        else if (a == "-lap" && i + 1 < argc) gLapTrack = argv[++i];
+        else if (a == "-laps" && i + 1 < argc) gLaps = atoi(argv[++i]);
+        else gP.Load(a);
+    }
     printf("APEXSIM physics test - %s, %.0f kg\n", gP.name.c_str(), gP.mass);
+    if (!gLapTrack.empty()) { TestLap(gLapTrack, gLaps); return 0; }
     PrintTyre();
     TestStandstill();
     TestAccel();
@@ -233,5 +543,15 @@ int main(int argc, char** argv) {
     TestStepSteer();
     TestLiftOff();
     TestWalls();
+    printf("--- feel / catchability (M3) ---\n");
+    TestPowerOversteer(0);
+    TestPowerOversteer(gP.tcLevel);
+    TestTrailBrake();
+    TestCrest();
+    TestKerbs();
+    TestFfb();
+    TestFfbCounterSteer();
+    TestThermal();
+    TestLap("bathurst", 3);
     return 0;
 }
