@@ -82,5 +82,17 @@ static void BindAll(Ini& ini, AppSettings& a, bool load) {
     ini.Bind("app", "setupDone", a.setupDone, load);
 }
 
-void AppSettings::Load() { Ini ini; if (ini.Load(UserDir() + "apexsim.ini")) { BindAll(ini, *this, true); loaded = true; } }
-void AppSettings::Save() const { if (readOnly) return; Ini ini; BindAll(ini, const_cast<AppSettings&>(*this), false); ini.Save(UserDir() + "apexsim.ini"); }
+void BindSettingsIni(Ini& ini, AppSettings& a, bool load) { BindAll(ini, a, load); }
+
+// apexsim.ini only (never in a profile file): the active profile
+static void BindProfileState(Ini& ini, AppSettings& a, bool load) {
+    if (load) a.activeProfile = ini.GetS("app", "activeProfile", a.activeProfile); else ini.SetS("app", "activeProfile", a.activeProfile);
+    ini.Bind("app", "activeProfileCats", a.activeProfileCats, load);
+}
+
+void AppSettings::Load() { Ini ini; if (ini.Load(UserDir() + "apexsim.ini")) { BindAll(ini, *this, true); BindProfileState(ini, *this, true); loaded = true; } }
+void AppSettings::Save() const {
+    if (readOnly) return;
+    Ini ini; BindAll(ini, const_cast<AppSettings&>(*this), false); BindProfileState(ini, const_cast<AppSettings&>(*this), false);
+    ini.Save(UserDir() + "apexsim.ini");
+}

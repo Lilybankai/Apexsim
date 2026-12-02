@@ -182,6 +182,29 @@ static std::string WindowsVersion() {
     return b;
 }
 
+// -uishots: a few demo profiles in the test profiles folder (shots\profiles), one "from another PC", one not a
+// profile at all; the first is active and slightly modified so the screenshots show the marker.
+static void SeedDemoProfiles(ProfileStore& ps, AppSettings& s, const DisplayInfo& di) {
+    ps.EnsureDir();
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((ps.Dir() + L"\\*.ini").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) { do DeleteFileW((ps.Dir() + L"\\" + fd.cFileName).c_str()); while (FindNextFileW(h, &fd)); FindClose(h); }
+    MachineSig here = CurrentMachine(s, di.monitors, di.monW, di.monH, di.spanned);
+    std::string base, err;
+    ps.Save("Bathurst baseline", "everyday set-up: wheel + triple 27in screens", s, here, "", &base, &err);
+    AppSettings soft = s; soft.ffb.gain = 0.30; soft.ffb.roadTexture = 0.6; soft.ffb.kerbs = 0.7;
+    ps.Save("Soft FFB for long stints", "lighter rim, less road texture", soft, here, "", nullptr, &err);
+    AppSettings carl = s; carl.ffb.gain = 0.55; carl.ffb.dirSign = 1; carl.disp.mode = 1; carl.disp.screenWidthCm = 80; carl.disp.screenHeightCm = 33.5;
+    carl.disp.distanceCm = 75; carl.ctl.steer.device = "Direct drive wheel"; carl.audio.eq[2] = 4;
+    MachineSig other{"0123456789abcdef", "Direct drive wheel", "1 monitor, 3440x1440"};
+    ps.Save("Carl's rig (34in ultrawide)", "from Carl: try the stronger FFB", carl, other, "", nullptr, &err);
+    if (FILE* g = _wfopen((ps.Dir() + L"\\notes.ini").c_str(), L"wb")) { fputs("this is not a settings file\r\n", g); fclose(g); }
+    ps.Refresh();
+    AppSettings fs; ProfileInfo pi;
+    if (ps.Load(base, s, fs, pi, nullptr, &err)) ps.SetActive(s, base, kProfileAllCats, fs);
+    s.brakeBias += 0.005;   // "modified since load"
+}
+
 static void LogSettings(const AppSettings& s) {
     const DisplaySettings& d = s.disp;
     Log("settings: layout %d, screen %.1f x %.1f cm, eye %.0f cm, bezel %.1f cm, side %.1f deg, fov scale %.2f, fullscreen %d, vsync %d",
@@ -348,6 +371,23 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     Menu menu;
     MenuContext mc; mc.sim = &sim; mc.settings = &settings; mc.carParams = &cp; mc.renderer = &gR; mc.display = dinfo;
     mc.trackName = trackName == "bathurst" ? "Mount Panorama" : track.name; mc.gpuName = gR.AdapterName();
+    // settings profiles: profiles\ next to the exe. Test runs use shots\profiles (never the player's own folder;
+    // -uishots fills it with demo profiles) and export to shots\profiles_export instead of the Desktop.
+    ProfileStore profiles;
+    {
+        wchar_t exe[MAX_PATH] = {}, cwd[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH); GetCurrentDirectoryW(MAX_PATH, cwd);
+        std::wstring exeDir = exe; exeDir = exeDir.substr(0, exeDir.find_last_of(L"\\/"));
+        profiles.SetDir(test ? std::wstring(cwd) + L"\\shots\\profiles" : exeDir + L"\\profiles");
+        if (test) { mc.profileExportDir = std::wstring(cwd) + L"\\shots\\profiles_export"; CreateDirectoryW(L"shots", nullptr); CreateDirectoryW(mc.profileExportDir.c_str(), nullptr); }
+        if (uiShots) SeedDemoProfiles(profiles, settings, mc.display);
+        profiles.Refresh();
+        profiles.InitActive(settings);
+        mc.profiles = &profiles;
+        sim.SetSettings(settings);
+        Log("profiles: %d in %s, active: %s", (int)profiles.List().size(), WideToUtf8(profiles.Dir()).c_str(),
+            profiles.HaveActive() ? settings.activeProfile.c_str() : "none");
+    }
     if (!test) menu.Open(settings.setupDone ? Menu::Screen::Main : Menu::Screen::Wizard);
     if (wizardTest) menu.Open(Menu::Screen::Wizard);
     bool menuWasActive = false;
@@ -634,7 +674,9 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
             static const UiStep steps[] = {
                 {L"main_menu", 1, 0}, {L"settings_display", 2, 0}, {L"settings_graphics", 2, 1}, {L"settings_controls", 2, 2},
                 {L"settings_ffb", 2, 3}, {L"settings_audio_eq", 2, 5}, {L"settings_motion", 2, 6}, {L"controls", 3, 0}, {L"wizard0_welcome", 4, 0}, {L"wizard1_screen", 4, 1},
-                {L"wizard2_wheel", 4, 2}, {L"wizard3_ffb", 4, 3}, {L"wizard4_graphics", 4, 4}, {L"wizard4_benchmark", 5, 4}, {L"hud", 0, 0}};
+                {L"wizard2_wheel", 4, 2}, {L"wizard3_ffb", 4, 3}, {L"wizard4_graphics", 4, 4}, {L"wizard4_benchmark", 5, 4},
+                {L"profiles_list", 6, 0}, {L"profiles_load_other_pc", 6, 1}, {L"profiles_save_new", 6, 2}, {L"profiles_delete_confirm", 6, 3},
+                {L"profiles_exported", 6, 4}, {L"hud", 0, 0}};
             const int nSteps = (int)(sizeof steps / sizeof steps[0]);
             static int phase = 0;   // 0: set up the screen, 1: shoot
             if (uiShot >= nSteps) gQuit = true;
@@ -649,6 +691,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
                 else if (u.screen == 3) { menu.Open(Menu::Screen::Main); menu.Open(Menu::Screen::Controls); }
                 else if (u.screen == 4) { if (menu.Current() != Menu::Screen::Wizard) menu.Open(Menu::Screen::Wizard); menu.SetWizardStep(u.arg); }
                 else if (u.screen == 5) { menu.SetWizardStep(4); menu.StartBenchmark(mc); }
+                else if (u.screen == 6) menu.ProfilesScript(mc, u.arg);
                 phase = 1; uiShotT = now + 0.8;
             } else if (menu.BenchRunning()) { uiShotT = now + 0.5; } else {
                 wchar_t p[96]; swprintf(p, 96, L"shots\\ui_%02d_%s.png", uiShot, steps[uiShot].name);

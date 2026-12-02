@@ -5,6 +5,7 @@
 // stay available separately.
 #include "../sim/sim.h"
 #include "../render/renderer.h"
+#include "profiles.h"
 #include <string>
 
 struct DisplayInfo {
@@ -37,13 +38,15 @@ struct MenuContext {
     double dashLiftCm = 0;                       // current virtual dash offset
     bool audioRunning = false;
     double fps = 0;
+    ProfileStore* profiles = nullptr;            // settings profiles (Esc > Profiles)
+    std::wstring profileExportDir;               // "Export for sharing" folder ("" = the Desktop; test runs: shots\)
     // outputs (set during Draw, consumed by the main loop)
     bool settingsChanged = false, qualityChanged = false, quit = false, toggleFullscreen = false;
 };
 
 class Menu {
 public:
-    enum class Screen { None, Main, Settings, Controls, Wizard, Quit };
+    enum class Screen { None, Main, Settings, Controls, Wizard, Quit, Profiles };
     void Open(Screen s, int tab = 0);
     void Close();
     bool Active() const { return screen_ != Screen::None; }
@@ -60,7 +63,26 @@ public:
     // Called every frame after Renderer::End (drives the benchmark state machine).
     void Frame(MenuContext& c);
     bool pausedByMenu = false;   // the sim was paused when the menu opened (main loop resumes it on close)
+    // -uishots: put the Profiles screen into a state (0 list, 1 load from another PC, 2 save new, 3 delete
+    // confirm, 4 exported for sharing)
+    void ProfilesScript(MenuContext& c, int step);
 private:
+    void DrawProfiles(MenuContext& c, const SimStatus& st);
+    void ProfileStatusLine(MenuContext& c);
+    void BeginLoad(MenuContext& c, const std::string& file);
+    struct ProfUi {
+        enum Mode { List, Load, SaveNew, Overwrite, Rename, Delete } mode = List;
+        std::string sel;                       // selected file
+        char name[96] = {}, notes[420] = {};
+        bool cats[PC_Count] = {}; bool keepStrength = false;
+        AppSettings pending; ProfileInfo pendingInfo; int rejected = 0; bool foreign = false;
+        MachineSig here;
+        std::string msg; bool msgErr = false; double msgUntil = 0;
+        std::wstring lastExport;
+        FileDialogJob dlg; int dlgKind = 0;    // 1 import, 2 export to
+        bool refreshed = false;
+    } pu_;
+    Screen profBack_ = Screen::Main;
     void DrawMain(MenuContext& c, const SimStatus& st);
     void DrawSettings(MenuContext& c, const SimStatus& st);
     void DrawControls(MenuContext& c, const SimStatus& st, bool compact);
