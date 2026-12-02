@@ -135,16 +135,38 @@ V3 Track::TerrainN(double x, double z) const {
 }
 
 // Squared horizontal distance from (x,z) to segment i; u = 0..1 along, t = signed lateral (+ right).
+// (x, z) -> station u along segment i and lateral offset t: the exact inverse of At(). A segment's region is
+// bounded by the cross-section lines of its two stations (each along that station's right vector), and the
+// cross-section direction is interpolated in between, exactly as the road mesh is built (scene.cpp uses At()).
+// The old perpendicular projection onto each straight 2 m chord disagreed with that: on the inside of a
+// corner two neighbouring chords mapped the same point to stations about t x (heading change) apart, so the
+// height (grade x that), bank and kerb profile stepped at every station boundary. At Forrest's Elbow the
+// inside wheels hit a 2 m "washboard" (inside front unloading to 0 N at 12 Hz): the high-frequency
+// shake in tight corners. Returns the squared distance used to pick the segment (t^2 inside its region).
 double Track::ProjectSeg(int i, double x, double z, double& t, double& u) const {
     const TrackPoint& A = pts[i]; const TrackPoint& B = pts[(i + 1) % pts.size()];
-    double dx = B.p.x - A.p.x, dz = B.p.z - A.p.z, L2 = dx * dx + dz * dz;
-    u = L2 > 0 ? Clamp(((x - A.p.x) * dx + (z - A.p.z) * dz) / L2, 0.0, 1.0) : 0.0;
-    double px = A.p.x + dx * u, pz = A.p.z + dz * u;
-    double ex = x - px, ez = z - pz;
-    // right vector = cross(up, fwd) = (fwd.z, 0, -fwd.x)
-    double L = std::sqrt(L2); double rx = dz / L, rz = -dx / L;
+    const double dx = B.p.x - A.p.x, dz = B.p.z - A.p.z, L2 = dx * dx + dz * dz;
+    const double px = x - A.p.x, pz = z - A.p.z;
+    if (L2 <= 0) { u = 0; t = px * A.right.x + pz * A.right.z; return px * px + pz * pz; }
+    // f(u) = (P - A - D u) . F(u), F(u) = lerp(A.fwd, B.fwd, u): quadratic, solved by Newton from the chord projection
+    const double fax = A.fwd.x, faz = A.fwd.z, gx = B.fwd.x - fax, gz = B.fwd.z - faz;
+    const double c0 = px * fax + pz * faz, c1 = px * gx + pz * gz - (dx * fax + dz * faz), c2 = -(dx * gx + dz * gz);
+    double uu = (px * dx + pz * dz) / L2;
+    for (int k = 0; k < 4; k++) {
+        const double f = c0 + uu * (c1 + uu * c2), df = c1 + 2 * c2 * uu;
+        if (std::fabs(df) < 1e-12) break;
+        uu -= f / df;
+    }
+    if (!std::isfinite(uu)) uu = (px * dx + pz * dz) / L2;
+    u = Clamp(uu, 0.0, 1.0);
+    const double cx = dx * u, cz = dz * u;
+    double rx = A.right.x + (B.right.x - A.right.x) * u, rz = A.right.z + (B.right.z - A.right.z) * u;
+    const double rl = std::sqrt(rx * rx + rz * rz); if (rl > 1e-9) { rx /= rl; rz /= rl; }
+    const double ex = px - cx, ez = pz - cz;
     t = ex * rx + ez * rz;
-    return ex * ex + ez * ez;
+    // outside the region: distance to the nearest station cross-section adds on (picks the neighbour)
+    const double over = (uu - u) * std::sqrt(L2);
+    return t * t + over * over;
 }
 
 double Track::CentreH(int seg, double u, double* slope) const {
@@ -206,7 +228,8 @@ GroundHit Track::Query(double x, double z, int hint) const {
         // on the road: analytic normal from the centreline slope and banking
         double bank = Lerp(A.bank, B.bank, bestU);
         double slopeF; CentreH(best, bestU, &slopeF);
-        V3 tf = Norm(A.fwd + V3{0, slopeF, 0}), tr = Norm(A.right + V3{0, -std::tan(bank), 0});
+        const V3 fu = Norm(A.fwd * (1 - bestU) + B.fwd * bestU), ru = Norm(A.right * (1 - bestU) + B.right * bestU);
+        V3 tf = Norm(fu + V3{0, slopeF, 0}), tr = Norm(ru + V3{0, -std::tan(bank), 0});
         g.n = Norm(Cross(tf, tr));
     } else {
         // verge / terrain: finite differences of the blended surface (only off-road, so rarely paid)

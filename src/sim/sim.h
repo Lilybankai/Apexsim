@@ -19,9 +19,11 @@ struct RenderState {
     V3 accelLocal;              // body-frame acceleration (m/s^2), smoothed ~50 ms
     V3 headD;                   // driver head displacement vs the chassis at strength 1 (body frame, m; head_motion.h)
     double vibRoad = 0;         // RMS of high-passed suspension velocity (m/s): road/kerb texture (envelope)
-    // camera vibration at strength 1 (head_motion.h ChassisVib): chassis 4-25 Hz through the seat/neck
-    // resonators + the structure-borne 15-45 Hz buzz from the suspension forces. deg, deg, m
+    // camera vibration at strength 1 (head_motion.h ChassisVib): head nod / roll below 5 Hz (deg) and eye heave
+    // from the chassis 4-25 Hz motion + the structure-borne 15-45 Hz buzz (m)
     double vibPitch = 0, vibRoll = 0, vibHeave = 0;
+    double bodyRoll = 0, bodyPitch = 0;   // low-passed suspension roll / pitch (rad, head_motion.h BodyAttitude)
+    double stabPitch = 0, stabRoll = 0;   // gaze stabilisation of the chassis' fast pitch / roll (rad, GazeStab)
     double rpm = 0, throttle = 0, speed = 0;
 };
 
@@ -119,6 +121,8 @@ private:
     double tvLp_[4] = {}, vibE_ = 0;   // camera vibration envelope (sim thread)
     HeadMotion head_;                  // driver head spring-damper model (sim thread)
     ChassisVib vib_;                   // physically driven camera vibration (sim thread)
+    BodyAttitude body_;                // low-passed body roll / pitch for the visibility gain (sim thread)
+    GazeStab stab_;                    // gaze stabilisation of the chassis' fast rotation (sim thread)
     Audio* audio_ = nullptr; AudioFrame af_;   // persistent: the frame helper keeps peak-holds in it
     int64_t qpc0_ = 0;
     Car car_;

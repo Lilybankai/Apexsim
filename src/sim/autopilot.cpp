@@ -159,7 +159,10 @@ CarInput Autopilot::Drive(const Car& c, const CarInput& base) {
         if (d < bd) { bd = d; bj = j; bu = u; }
     }
     const V3& LA = line_[bj]; const V3& LB = line_[(bj + 1) % n];
-    V3 lp = LA + (LB - LA) * bu, ldir = Norm(V3{LB.x - LA.x, 0, LB.z - LA.z});
+    // heading: the polyline's tangent interpolated along the segment (a per-segment heading steps at every
+    // station, k x 2 m, which through the preview distance became a steering sawtooth at station rate)
+    auto tang = [&](int j) { const V3& P = line_[(j - 1 + n) % n]; const V3& Q = line_[(j + 1) % n]; return Norm(V3{Q.x - P.x, 0, Q.z - P.z}); };
+    V3 lp = LA + (LB - LA) * bu, ldir = Norm(tang(bj) * (1 - bu) + tang((bj + 1) % n) * bu);
     V3 lr{ldir.z, 0, -ldir.x};
     double e = Dot(c.pos - lp, lr);                        // + = right of the line
     double sLine = track_->pts[bj].s + bu * step;          // station of the nearest line point
@@ -169,11 +172,17 @@ CarInput Autopilot::Drive(const Car& c, const CarInput& base) {
     double L = std::max(4.0, v * Tp);
     double ePred = e + L * std::sin(psi);
     double kffSigned = 0;
-    { // signed line curvature a little ahead (steering + tyre lag)
-        int a = idx(sLine + v * 0.12 - 8), b = idx(sLine + v * 0.12), cc = idx(sLine + v * 0.12 + 8);
-        double ha = std::atan2(line_[b].x - line_[a].x, line_[b].z - line_[a].z), hb = std::atan2(line_[cc].x - line_[b].x, line_[cc].z - line_[b].z);
-        double dl = Len(V3{line_[b].x - line_[a].x, 0, line_[b].z - line_[a].z}) + Len(V3{line_[cc].x - line_[b].x, 0, line_[cc].z - line_[b].z});
-        kffSigned = std::remainder(hb - ha, 2 * kPi) / std::max(1.0, 0.5 * dl); // arc length along the line itself
+    { // signed line curvature a little ahead (steering + tyre lag), interpolated between the line's stations:
+      // taken from whole stations it stepped every 2 m, which at 85 km/h was a 12 Hz sawtooth of up to
+      // a quarter of the lock in tight corners (Forrest's Elbow) and shook the whole car
+        auto kAt = [&](double s0) {
+            int a = idx(s0 - 8), b = idx(s0), cc = idx(s0 + 8);
+            double ha = std::atan2(line_[b].x - line_[a].x, line_[b].z - line_[a].z), hb = std::atan2(line_[cc].x - line_[b].x, line_[cc].z - line_[b].z);
+            double dl = Len(V3{line_[b].x - line_[a].x, 0, line_[b].z - line_[a].z}) + Len(V3{line_[cc].x - line_[b].x, 0, line_[cc].z - line_[b].z});
+            return std::remainder(hb - ha, 2 * kPi) / std::max(1.0, 0.5 * dl); // arc length along the line itself
+        };
+        const double sk = sLine + v * 0.12, fr = sk / step - std::floor(sk / step);
+        kffSigned = kAt(sk) * (1 - fr) + kAt(sk + step) * fr;
     }
     double kcmd = kffSigned - 2 * ePred / (L * L);
     // road-wheel angle: kinematic + understeer allowance that grows with lateral acceleration

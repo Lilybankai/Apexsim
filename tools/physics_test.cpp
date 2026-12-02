@@ -13,6 +13,7 @@
 #include "../src/track/racing_line.h"
 #include "../src/sim/head_motion.h"
 #include "../src/audio/audio_frame.h"
+#include "../src/sim/camera_motion.h"
 
 static const double DT = 0.001;
 static CarParams gP;
@@ -352,6 +353,75 @@ static void TestTrailBrake() {
     printf("[trail braking 150 km/h, 22 deg wheel] peak yaw %.1f deg/s lifted vs %.1f deg/s on 40%% brake (+%.0f%%), max beta %.1f vs %.1f deg -> %s\n",
            yawPk[0], yawPk[1], (yawPk[1] / std::max(1e-6, yawPk[0]) - 1) * 100, betaPk[0], betaPk[1],
            (yawPk[1] > yawPk[0] * 1.02 && betaPk[1] < 10) ? "PASS (rotates, stays catchable)" : "CHECK");
+}
+
+// (c) Turn-in stability: from a straight at 80 / 150 / 220 km/h the wheel is turned (0.25 s ramp) to the lock of
+//     a steady ~85 % of the limit corner, three ways: holding speed (throttle PI), lifting off (throttle 0 at
+//     turn-in) and trail braking (brake 35 % at turn-in, released linearly over 1.2 s). Over the first 2.5 s:
+//     rear / front slip angle ratio (axle means, while the fronts carry > 1 deg), peak rear combined slip,
+//     body slip and the yaw overshoot (peak yaw rate over its 2-2.5 s mean). A stable GT3: the rear runs
+//     less slip angle than the front through turn-in, trail braking rotates it a bit more but never past the
+//     front, no yaw overshoot to speak of.
+struct TurnInRes { double ratio = 0, rhoR = 0, beta = 0, over = 0, lat = 0, yawSS = 0, kappaR = 0; };
+static double SteerForG(double kmh, double g) {   // steady lock for a target lateral g (a few corrections)
+    const double v = kmh / 3.6;
+    double steer = std::atan(gP.wheelbase * g * 9.81 / (v * v)) / kDeg * gP.steerRatio / (gP.wheelRotation / 2) * 1.6;
+    for (int it = 0; it < 4; it++) {
+        Car c = NewCar(); Accelerate(c, kmh);
+        SteadyCorner(c, kmh, steer, 4.0);
+        double lat = std::fabs(c.tel.latG);
+        if (lat < 0.2) break;
+        steer *= Clamp(g / lat, 0.7, 1.4);
+    }
+    return steer;
+}
+static TurnInRes TurnIn(double kmh, double steer, int mode) {   // mode 0 hold, 1 lift, 2 trail brake
+    Car c = NewCar(); Accelerate(c, kmh);
+    CarInput in; double integ = 0;
+    for (int i = 0; i < 500; i++) {   // settle at speed
+        double err = kmh - Driver::Kmh(c); integ = Clamp(integ + err * DT, -5.0, 5.0);
+        in.throttle = Clamp(0.3 + err * 0.15 + integ * 0.4, 0.0, 1.0); in.steer = 0; AutoShift(c, in); c.Step(in, DT);
+    }
+    TurnInRes r; double t = 0, pk = 0, ss = 0; int nss = 0;
+    for (int i = 0; i < 2500; i++) {
+        in.steer = steer * std::min(1.0, t / 0.25);
+        if (mode == 0) { double err = kmh - Driver::Kmh(c); integ = Clamp(integ + err * DT, -5.0, 5.0); in.throttle = Clamp(0.3 + err * 0.15 + integ * 0.4, 0.0, 1.0); in.brake = 0; }
+        else if (mode == 1) { in.throttle = 0; in.brake = 0; }
+        else { in.throttle = 0; in.brake = 0.35 * std::max(0.0, 1 - t / 1.2); }
+        AutoShift(c, in); c.Step(in, DT); t += DT;
+        double aF = 0.5 * (std::fabs(c.w[FL].alphaDeg) + std::fabs(c.w[FR].alphaDeg)), aR = 0.5 * (std::fabs(c.w[RL].alphaDeg) + std::fabs(c.w[RR].alphaDeg));
+        if (aF > 1.0) r.ratio = std::max(r.ratio, aR / aF);
+        r.rhoR = std::max(r.rhoR, RearRho(c)); r.beta = std::max(r.beta, std::fabs(Beta(c)));
+        r.kappaR = std::min(r.kappaR, std::min(c.w[RL].kappa, c.w[RR].kappa));
+        pk = std::max(pk, std::fabs(Yaw(c)));
+        if (t > 2.0) { ss += std::fabs(Yaw(c)); nss++; }
+        r.lat = std::max(r.lat, std::fabs(c.tel.latG));
+        if (gTrace == "turnin2" && i % 50 == 0) printf("   m%d t=%.2f v=%.0f yaw=%.1f beta=%.2f lat=%.2f aF=%.2f aR=%.2f rhoF=%.2f rhoR=%.2f fzF=%.0f/%.0f fzR=%.0f/%.0f roll=%.2f\n", mode, t, Driver::Kmh(c), Yaw(c), Beta(c), c.tel.latG, aF, aR, 0.5*(c.w[FL].rho+c.w[FR].rho), RearRho(c), c.w[FL].fz, c.w[FR].fz, c.w[RL].fz, c.w[RR].fz, (c.w[FR].travel-c.w[FL].travel)*1000);
+    }
+    r.yawSS = nss ? ss / nss : 0; r.over = r.yawSS > 0 ? pk / r.yawSS - 1 : 0;
+    return r;
+}
+static void TestTurnIn() {
+    const double sp[3] = {80, 150, 220}, gt[3] = {1.3, 1.5, 1.7};   // ~85-90 % of the steady limit at each speed
+    int fails = 0;
+    for (int k = 0; k < 3; k++) {
+        double steer = SteerForG(sp[k], gt[k]);
+        printf("[turn-in %3.0f km/h, %.0f deg wheel (%.2f g steady)]", sp[k], steer * gP.wheelRotation / 2, gt[k]);
+        const char* nm[3] = {"hold", "lift", "trail brake"};
+        for (int m = 0; m < 3; m++) {
+            TurnInRes r = TurnIn(sp[k], steer, m);
+            // limits: the rear runs clearly less slip angle than the front (ratio < 0.90; trail braking may rotate it
+            // a little more: < 1.12), the rear stays well under its combined-slip peak (rho < 0.80; trail braking
+            // < 0.95), body slip < 3.5 deg (trail braking < 4.5), yaw-rate overshoot < 45 % (at 220 km/h with a
+            // 0.25 s wheel ramp, load sensitivity alone makes ~30 %). Before this pass trail braking spun the car
+            // at 150 and 220 km/h (rear rho 2.7 / 2.0, beta 16 / 13 deg).
+            bool ok = r.ratio < (m == 2 ? 1.12 : 0.90) && r.rhoR < (m == 2 ? 0.95 : 0.80) && r.beta < (m == 2 ? 4.5 : 3.5) && r.over < 0.45;
+            fails += !ok;
+            printf(" %s: aR/aF %.2f, rear rho %.2f, kappaR %.3f, beta %.1f deg, yaw overshoot %.0f%% (%.1f deg/s), peak %.2f g%s", nm[m], r.ratio, r.rhoR, r.kappaR, r.beta, r.over * 100, r.yawSS, r.lat, ok ? "" : " <-");
+            printf(m < 2 ? " |" : "\n");
+        }
+    }
+    printf("[turn-in] %s\n", fails ? "FAIL (rear too loose on turn-in)" : "PASS (rear stays planted, trail braking rotates it progressively)");
 }
 
 // Straight test road (4 km up +z, return leg far away) with an optional crest and optional kerbs.
@@ -811,12 +881,135 @@ static void TestLap(const std::string& trackName, int laps) {
             double bPS = std::sqrt(bq[0][0] / vn[0]), bPO = std::sqrt(bq[1][0] / vn[1]), bHS = std::sqrt(bq[0][1] / vn[0]), bHO = std::sqrt(bq[1][1] / vn[1]);
             printf("[camera buzz] structure-borne (15-45 Hz wheel forces) RMS: smooth %.4f deg / %.3f mm, Mountain %.4f deg / %.3f mm; audio body rumble source %.3f / %.3f m/s2, on kerbs %.3f\n",
                    bPS, bHS * 1000, bPO, bHO * 1000, bvn[0] ? bvq[0] / bvn[0] : 0.0, bvn[1] ? bvq[1] / bvn[1] : 0.0, bvn[2] ? bvq[2] / bvn[2] : 0.0);
-            bool ok3 = pS + bPS > 0.002 && pO + bPO > 1.4 * (pS + bPS) && hO + bHO > hS + bHS;
+            // (the view shows the heave; the nod is low-passed at 5 Hz for the view, camera_motion.h)
+            bool ok3 = pS + bPS > 0.002 && pO + bPO > pS + bPS && hO + bHO > 1.2 * (hS + bHS);
             printf("[camera vibration] seat accel (4-25 Hz) RMS vertical %.2f / %.2f m/s2, pitch %.1f / %.1f rad/s2; head nod / heave RMS at speed: smooth %.4f deg / %.3f mm, Mountain %.4f deg / %.3f mm -> %s\n",
                    std::sqrt(vaq[0][0] / vn[0]), std::sqrt(vaq[1][0] / vn[1]), std::sqrt(vaq[0][1] / vn[0]), std::sqrt(vaq[1][1] / vn[1]),
                    pS, hS * 1000, pO, hO * 1000, ok3 ? "PASS (living buzz, Mountain busier)" : "CHECK");
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Camera motion (the view as main.cpp composes it, src/sim/camera_motion.h): high-frequency content of the
+// view's rotation and translation over an autopilot lap of Bathurst, in corners and over kerbs. HF = a
+// 4th-order Butterworth high-pass at 8 Hz of the camera's world orientation (integrated body-frame angle
+// increments, pitch / yaw / roll) and of the eye position. Rotational jitter is what is uncomfortable on
+// triple screens (the whole 150+ degree image shakes); a little translational buzz reads as the road.
+// ---------------------------------------------------------------------------------------------
+struct HfBiquad {   // RBJ high-pass, direct form I
+    double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+    void Set(double f, double fs, double Q) {
+        const double w = 2 * kPi * f / fs, cw = std::cos(w), al = std::sin(w) / (2 * Q), a0 = 1 + al;
+        b0 = (1 + cw) / 2 / a0; b1 = -(1 + cw) / a0; b2 = (1 + cw) / 2 / a0; a1 = -2 * cw / a0; a2 = (1 - al) / a0;
+    }
+    double Tick(double x) { double y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2; x2 = x1; x1 = x; y2 = y1; y1 = y; return y; }
+};
+struct Hp8 {        // 4th-order Butterworth HP (Q 0.541, 1.307)
+    HfBiquad a, b; bool init = false;
+    double Tick(double x) { if (!init) { a.Set(8.0, 1000, 0.5412); b.Set(8.0, 1000, 1.3066); init = true; } return b.Tick(a.Tick(x)); }
+};
+struct CamTrack {   // follows one camera variant: HF angle (deg) and HF position (mm) per tick
+    Hp8 r[3], p[3]; Quat prevQ; bool have = false; double ang[3] = {}, origin[3] = {};
+    double rotDeg = 0, posMm = 0, rotV[3] = {};
+    void Tick(const Quat& q, const V3& eye) {
+        if (!have) { prevQ = q; have = true; origin[0] = eye.x; origin[1] = eye.y; origin[2] = eye.z; }
+        Quat d = prevQ.Conj() * q; prevQ = q;
+        const double sg = d.w < 0 ? -2.0 : 2.0;
+        ang[0] += sg * d.x; ang[1] += sg * d.y; ang[2] += sg * d.z;
+        double s2 = 0, t2 = 0; const double e[3] = {eye.x - origin[0], eye.y - origin[1], eye.z - origin[2]};
+        for (int k = 0; k < 3; k++) { rotV[k] = r[k].Tick(ang[k]) / kDeg; s2 += rotV[k] * rotV[k]; double y = p[k].Tick(e[k]) * 1000; t2 += y * y; }
+        rotDeg = std::sqrt(s2); posMm = std::sqrt(t2);
+    }
+};
+struct CamAcc {     // RMS + peak over a window class
+    double r2 = 0, p2 = 0, rPk = 0, pPk = 0; long n = 0;
+    void Add(const CamTrack& t) { r2 += t.rotDeg * t.rotDeg; p2 += t.posMm * t.posMm; rPk = std::max(rPk, t.rotDeg); pPk = std::max(pPk, t.posMm); n++; }
+    double Rr() const { return n ? std::sqrt(r2 / n) : 0; }
+    double Pr() const { return n ? std::sqrt(p2 / n) : 0; }
+};
+struct CamHfResult { double cornerRot = 0, cornerPos = 0, kerbRot = 0, kerbRotPk = 0, kerbPos = 0; };
+
+// variants: 0 = full (default settings), 1 = rigid (physics only), 2 = body visibility only, 3 = head only, 4 = vibration only
+static CamHfResult TestCameraMotion(bool print) {
+    static Track tr; std::string err;
+    if (tr.pts.empty() && !LoadTrack(DataDir() + "tracks\\bathurst\\", tr, err)) { printf("[camera] %s\n", err.c_str()); return {}; }
+    Car c; c.Init(gP, &tr); c.Reset(tr.startPos, tr.startYaw);
+    Autopilot ap; ap.Build(tr, c);
+    HeadMotion head; ChassisVib vib; BodyAttitude body; GazeStab stab;
+    const double trkAvg = 0.5 * (gP.front.track + gP.rear.track);
+    CamMotionSettings set[5];
+    set[1].rigid = true;
+    set[2].headMotion = 0; set[2].camShake = 0;
+    set[3].bodyMotion = 1; set[3].camShake = 0;
+    set[4].bodyMotion = 1; set[4].headMotion = 0;
+    const V3 eyeC{gP.eyeX, gP.eyeY, gP.eyeZ};
+    const V3 eyeL{gP.eyeX, gP.eyeY - 0.136, gP.eyeZ - 0.01};
+    CamTrack trk[5];
+    // windows: 0 Hell Corner, 1 Forrest's Elbow, 2 the Chase, 3 all corners (|lat| > 1.2 g), 4 kerbs (any wheel, + 0.3 s)
+    CamAcc acc[5][5];
+    const double win[3][2] = {{330, 480}, {3870, 3990}, {5480, 5700}};
+    double t = 0, lastS = -1, latLp = 0, kerbHold = 0; bool halfway = false; int done = 0;
+    // spectrum of the full camera's HF rotation in the corners (which frequencies make the jitter)
+    const int nF = 14; double fq[nF], re[nF] = {}, im[nF] = {}; long nSpec = 0;
+    for (int k = 0; k < nF; k++) fq[k] = 8.0 + 4.0 * k;
+    while (done < 2 && t < 400) {
+        CarInput in = ap.Drive(c, CarInput{});
+        c.Step(in, DT); t += DT;
+        GroundHit g = tr.Query(c.pos.x, c.pos.z, c.w[0].hint);
+        head.Step(c.vel, c.angVel, c.rot, eyeC, DT, false);
+        vib.Step(c.vel, c.angVel, c.rot, eyeC, DT, false);
+        { double fsw[4]; for (int k = 0; k < 4; k++) fsw[k] = c.w[k].fsAvg; vib.StepWheels(fsw, DT, false); }
+        { double trv[4]; for (int k = 0; k < 4; k++) trv[k] = c.w[k].travel; body.Step(trv, trkAvg, gP.wheelbase, DT); }
+        stab.Step(c.angVel, c.rot, DT, false);
+        CamMotionIn ci; ci.pos = c.pos; ci.rot = c.rot; ci.bodyRoll = body.roll; ci.bodyPitch = body.pitch; ci.stabPitch = stab.pitch; ci.stabRoll = stab.roll;
+        ci.headD = head.d; ci.vibPitch = vib.pitchLf; ci.vibRoll = vib.rollLf; ci.vibHeave = vib.heave + vib.buzzH;
+        for (int v = 0; v < 5; v++) {
+            CamMotionOut o = ComposeCameraMotion(ci, set[v], gP);
+            trk[v].Tick(o.headRot, o.pos + o.rot.Rot(eyeL + o.hm));
+        }
+        latLp += (c.tel.latG - latLp) * 0.02;
+        bool kerb = false; for (int k = 0; k < 4; k++) kerb |= c.w[k].surface == SURF_KERB;
+        kerbHold = kerb ? 0.3 : std::max(0.0, kerbHold - DT);
+        if (done == 1) {
+            bool inW[5] = {false, false, false, std::fabs(latLp) > 1.2, kerbHold > 0};
+            for (int w = 0; w < 3; w++) inW[w] = g.s > win[w][0] && g.s < win[w][1];
+            for (int w = 0; w < 5; w++) if (inW[w]) for (int v = 0; v < 5; v++) acc[w][v].Add(trk[v]);
+            if (gTrace == "camcsv" && g.s > 3700 && g.s < 4000) {
+                static FILE* q = fopen("cam_trace.csv", "w");
+                const V3 wb = c.rot.InvRot(c.angVel);
+                if (q) fprintf(q, "%.3f,%.1f,%.2f,%.3f,%.4f,%.4f,%.4f,%.1f,%.1f,%.1f,%.1f,%.2f,%.2f,%.2f,%.2f,%.5f,%.5f,%.5f,%.5f,%.4f,%.4f,%.4f,%.4f,%d%d%d%d,%.3f,%.3f\n",
+                              t, g.s, c.tel.speed * 3.6, c.tel.latG, wb.x, wb.y, wb.z, c.w[0].fz, c.w[1].fz, c.w[2].fz, c.w[3].fz,
+                              c.w[0].alphaDeg, c.w[1].alphaDeg, c.w[2].alphaDeg, c.w[3].alphaDeg, c.w[0].travel, c.w[1].travel, c.w[2].travel, c.w[3].travel,
+                              c.w[0].rho, c.w[1].rho, c.w[2].rho, c.w[3].rho, c.w[0].surface, c.w[1].surface, c.w[2].surface, c.w[3].surface, in.steer, trk[0].rotV[2]);
+            }
+            if (inW[3] && !inW[4]) {
+                nSpec++;
+                for (int k = 0; k < nF; k++) { double ph = 2 * kPi * fq[k] * t, x = trk[0].rotV[0] + trk[0].rotV[2]; re[k] += x * std::cos(ph); im[k] += x * std::sin(ph); }
+            }
+        }
+        if (lastS >= 0) {
+            if (g.s > tr.length * 0.45 && g.s < tr.length * 0.55) halfway = true;
+            if (lastS > tr.length - 60 && g.s < 60) { if (halfway) done++; halfway = false; }
+        }
+        lastS = g.s;
+    }
+    CamHfResult res;
+    res.cornerRot = acc[3][0].Rr(); res.cornerPos = acc[3][0].Pr(); res.kerbRot = acc[4][0].Rr(); res.kerbRotPk = acc[4][0].rPk; res.kerbPos = acc[4][0].Pr();
+    if (print) {
+        const char* wn[5] = {"Hell Corner", "Forrest's Elbow", "the Chase", "all corners >1.2 g", "kerbs"};
+        const char* vn[5] = {"full", "rigid", "body", "head", "vib"};
+        printf("[camera HF > 8 Hz] rotation RMS / peak (deg), translation RMS / peak (mm); variants: full view, rigid (physics only), body visibility only, head only, vibration only\n");
+        for (int w = 0; w < 5; w++) {
+            printf("  %-19s", wn[w]);
+            for (int v = 0; v < 5; v++) printf(" %s %.4f/%.3f deg %.2f/%.1f mm%s", vn[v], acc[w][v].Rr(), acc[w][v].rPk, acc[w][v].Pr(), acc[w][v].pPk, v < 4 ? " |" : "\n");
+        }
+        printf("  corner rotation spectrum (pitch+roll, rel. amplitude):");
+        double mx = 1e-12; for (int k = 0; k < nF; k++) mx = std::max(mx, std::hypot(re[k], im[k]));
+        for (int k = 0; k < nF; k++) printf(" %.0fHz:%.2f", fq[k], std::hypot(re[k], im[k]) / mx);
+        printf(" (n %ld)\n", nSpec);
+    }
+    return res;
 }
 
 // Bake the minimum-lap-time racing line for this car into data/tracks/<track>/line.csv.
@@ -909,6 +1102,9 @@ int main(int argc, char** argv) {
     if (!gBake.empty()) { BakeLine(gBake); return 0; }
     if (gTrace == "layers") { TestFfbLayers(); TestTyreTransient(); return 0; }
     if (!gLapTrack.empty()) { TestLap(gLapTrack, gLaps); return 0; }
+    if (gTrace == "camera" || gTrace == "camcsv") { TestCameraMotion(true); return 0; }
+    if (gTrace == "turnin2") { TurnIn(220, SteerForG(220, 1.9), 0); return 0; }
+    if (gTrace == "turnin") { TestTurnIn(); TestTrailBrake(); TestLiftOff(); TestStepSteer(); TestBalance(); return 0; }
     PrintTyre();
     TestStandstill();
     TestAccel();
@@ -923,6 +1119,7 @@ int main(int argc, char** argv) {
     TestPowerOversteer(0);
     TestPowerOversteer(gP.tcLevel);
     TestTrailBrake();
+    TestTurnIn();
     TestCrest();
     TestKerbs();
     TestFfb();
@@ -934,6 +1131,14 @@ int main(int argc, char** argv) {
     TestSurfaceDeterminism();
     TestSurfaceGrip();
     TestLap("bathurst", 3);
+    {   // camera: no rotational jitter. Budget: 0.02 deg RMS above 8 Hz in corners is ~1 px on a 7680 px triple
+        // (~45 px/deg) and about what the rigid chassis itself carries; the old view measured 0.124 deg
+        // (peaks 0.58). Kerbs: 0.04 deg RMS / 0.10 deg peak (old 0.12 / 0.35).
+        CamHfResult r = TestCameraMotion(true);
+        bool ok = r.cornerRot > 0 && r.cornerRot < 0.02 && r.kerbRot < 0.04 && r.kerbRotPk < 0.10 && r.cornerPos < 1.0;
+        printf("[camera HF] corners %.4f deg RMS (limit 0.02), %.2f mm; kerbs %.4f deg RMS / %.3f peak (limits 0.04 / 0.10), %.2f mm -> %s\n",
+               r.cornerRot, r.cornerPos, r.kerbRot, r.kerbRotPk, r.kerbPos, ok ? "PASS (smooth view: low-frequency rotation only)" : "FAIL");
+    }
     printf("--- keyboard / gamepad fallback (M5) ---\n");
     TestPadLap("bathurst", 2, false);
     TestPadLap("bathurst", 2, true);

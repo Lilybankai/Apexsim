@@ -113,8 +113,15 @@ struct ChassisVib {
     }
     V3 prevV, prevW; bool have = false;
     double pitch = 0, roll = 0, heave = 0;   // head nod (deg, + = nose down), roll (deg), heave (m) vs the car
+    // What the view gets as ROTATION: the nod / roll above low-passed at 5 Hz (2nd order). The eyes stabilise
+    // gaze against head rotation (vestibulo-ocular reflex, gain ~1 well past 10 Hz), so a driver does not see
+    // the world shake in rotation at the seat / neck resonance; on a fixed screen every bit of rotational
+    // vibration we draw would be retinal slip a real driver never gets (and on triples the whole 150+ degree
+    // image shakes). The fast part stays in the translation (heave) and in the rim / seat / sound.
+    Biquad lpP, lpR; double pitchLf = 0, rollLf = 0;
     void Reset() { cH = Ch{{}, {}, 6.0, 0.35}; cP = Ch{{}, {}, 9.0, 0.35}; cR = Ch{{}, {}, 9.0, 0.35}; have = false; pitch = roll = heave = 0;
-                   zH = BandHi{}; zP = BandHi{}; zR = BandHi{}; buzzH = buzzP = buzzR = 0; }
+                   zH = BandHi{}; zP = BandHi{}; zR = BandHi{}; buzzH = buzzP = buzzR = 0; lpP = Biquad{}; lpR = Biquad{}; pitchLf = rollLf = 0; lpInit = false; }
+    bool lpInit = false;
     // vel / angVel: world (CoG); rot: body -> world; eye: eye point relative to the CoG (body frame)
     void Step(const V3& vel, const V3& angVel, const Quat& rot, const V3& eye, double dt, bool paused) {
         if (paused) { have = false; return; }
@@ -126,5 +133,47 @@ struct ChassisVib {
         heave = cH.Step(Clamp(a.y, -lim, lim), dt);
         pitch = cP.Step(Clamp(al.x, -lim * 10, lim * 10), dt) / kDeg;
         roll = cR.Step(Clamp(al.z, -lim * 10, lim * 10), dt) / kDeg;
+        if (!lpInit) { lpP.Set(false, 5.0, 1.0 / dt); lpR.Set(false, 5.0, 1.0 / dt); lpInit = true; }
+        pitchLf = lpP.Tick(pitch); rollLf = lpR.Tick(roll);
+    }
+};
+
+// Body roll / pitch as seen (the "visibility" gain in camera_motion.h scales it): the sprung mass' attitude
+// relative to the wheels, from the suspension travels, low-passed at 2.5 Hz (2nd order, critically damped).
+// Raw travel is not body motion: it also carries every wheel movement under a still body (road texture,
+// joints, kerb ridges, the ~17 Hz wheel hop), and scaled x2.5 that became a visible rotational shake. The
+// body's own roll / pitch modes are ~2-3 Hz, so the low-pass keeps the lean into a corner, the dive and the
+// squat, and a kerb strike still rocks the car once, as a damped thud.
+struct BodyAttitude {
+    double roll = 0, pitch = 0;       // rad (+ roll = rolled left, + pitch = nose down), low-passed
+    double r1 = 0, r2 = 0, p1 = 0, p2 = 0; bool init = false;
+    void Reset() { init = false; roll = pitch = r1 = r2 = p1 = p2 = 0; }
+    void Step(const double travel[4], double trackAvg, double wheelbase, double dt) {
+        const double rz = -std::atan(((travel[1] + travel[3]) - (travel[0] + travel[2])) * 0.5 / trackAvg);
+        const double px = std::atan(((travel[0] + travel[1]) - (travel[2] + travel[3])) * 0.5 / wheelbase);
+        if (!init) { r1 = r2 = rz; p1 = p2 = px; init = true; }
+        const double a = 1 - std::exp(-dt * 2 * kPi * 2.5 * 1.554);   // two cascaded 1st-order stages: -3 dB at 2.5 Hz
+        r1 += (rz - r1) * a; r2 += (r1 - r2) * a; p1 += (px - p1) * a; p2 += (p1 - p2) * a;
+        roll = r2; pitch = p2;
+    }
+};
+
+// Gaze stabilisation of the chassis' own fast rotation (the vestibulo-ocular reflex, see ChassisVib): the
+// view is counter-rotated by the part of the car's pitch / roll above ~5 Hz (2nd-order Butterworth high-pass
+// of the integrated body-frame angle; a ramp or a steady roll rate passes with no error, so the view still
+// follows every lean, crest and kerb rock). The cockpit keeps its physical vibration relative to the
+// view (it is drawn with the car), the world outside stays steady, as it does for a real driver.
+// Clamped to +-0.3 deg: a wall hit or a reset still moves the view with the car.
+struct GazeStab {
+    ChassisVib::Biquad hx[1], hz[1]; double ax = 0, az = 0, pitch = 0, roll = 0; bool init = false;
+    void Reset() { init = false; ax = az = pitch = roll = 0; hx[0] = ChassisVib::Biquad{}; hz[0] = ChassisVib::Biquad{}; }
+    // angVel: world; rot: body -> world
+    void Step(const V3& angVel, const Quat& rot, double dt, bool paused) {
+        if (paused) return;
+        if (!init) { hx[0].Set(true, 5.0, 1.0 / dt); hz[0].Set(true, 5.0, 1.0 / dt); init = true; }
+        const V3 wb = rot.InvRot(angVel);
+        ax += wb.x * dt; az += wb.z * dt;
+        const double lim = 0.3 * kDeg;
+        pitch = Clamp(-hx[0].Tick(ax), -lim, lim); roll = Clamp(-hz[0].Tick(az), -lim, lim);
     }
 };

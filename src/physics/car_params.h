@@ -56,7 +56,14 @@ struct AxleParams {
     double staticCamberDeg = -3.5;
     double camberGainDegPerM = -25; // camber change per m of bump travel
     double toeDeg = 0.0;          // + = toe-in
-    double brakeMaxTorque = 4500; // Nm per wheel at 100% pedal (before bias)
+    // Nm per wheel at 100% pedal and a 50 % balance bar, i.e. the caliper / disc torque per unit line pressure.
+    // Front 6-piston on 390 mm discs vs rear 4-piston on 380 mm (M4 GT3 EVO): front 5000 / rear 3550, so the
+    // driver's 57 % balance bar (a pressure split, as in the car) gives ~65 % of the brake TORQUE at the front.
+    // Before, 4500 / 4500 made 57 % a torque split: the rear got 43 % while it carries only ~30-38 % of the
+    // load under 1.3-2 g of braking, so any brake held into a corner locked up the rear's lateral grip first
+    // (physics_test turn-in: trail braking at 150 km/h spun the car, body slip 31 deg). Total torque per unit
+    // pedal is unchanged (~36 m/s^2), so pedal feel and the ABS are as before.
+    double brakeMaxTorque = 5000;
     TyreParams tyre;
 };
 
@@ -67,7 +74,10 @@ struct CarParams {
     double wheelbase = 2.917;     // m (public)
     double frontWeight = 0.475;   // static front weight fraction
     double cogHeight = 0.43;      // m above ground
-    double inertiaPitch = 2100, inertiaYaw = 2300, inertiaRoll = 520; // kg m^2
+    // kg m^2. Yaw: 2700 = a dynamic index Iz / (m a b) of ~0.9, typical of a long (5.02 m) front-mid-engined GT
+    // car with the fuel cell ahead of the rear axle and the wing / diffuser / splitter at the ends (2300 was 0.76,
+    // a nervous mid-engine figure).
+    double inertiaPitch = 2100, inertiaYaw = 2700, inertiaRoll = 520;
     AxleParams front, rear;
     // ---- aero ----
     // GT3 aero: L/D ~3.2 with cdA 1.12 -> ~680 kg downforce at 200 km/h (sea level), ~620 kg at
@@ -122,8 +132,14 @@ struct CarParams {
         rear.track = 1.66; rear.unsprungMass = 50; rear.springRate = 170000;
         rear.bumpSlow = 7200; rear.bumpFast = 3600; rear.reboundSlow = 12500; rear.reboundFast = 6800;
         rear.arbRate = 60000; rear.rollCentre = 0.10; rear.antiTan = 0.050; rear.staticCamberDeg = -2.8; rear.camberGainDegPerM = -20;
-        rear.toeDeg = 0.20; rear.brakeMaxTorque = 4500;
+        rear.toeDeg = 0.20; rear.brakeMaxTorque = 3550;   // rear toe-in 0.2 deg per wheel (GT3 stability setting)
         rear.tyre.radius = 0.355; rear.tyre.width = 0.31; rear.tyre.inertia = 1.4;
+        // The rear slick is the bigger tyre (Michelin 31/71-18 vs 30/68-18; Pirelli 325/705 vs 325/680 on a 13" vs
+        // 12.5" rim): a longer, wider contact patch and more air volume. It is rated for more load (reference
+        // load 3800 vs 3500 N, so the heavier, aero-loaded rear loses less friction to load sensitivity) and
+        // its carcass is a little stiffer laterally (peak slip angle 6.8 vs 7.0 deg). Before, both axles had the
+        // front tyre: the rear ran 83-87 % of the front's slip angle on turn-in, now ~75-80 %.
+        rear.tyre.fz0 = 3800; rear.tyre.peakSlipAngleDeg = 6.8;
         front.toeDeg = -0.05;
     }
     void Load(const std::string& iniPath);  // missing keys keep defaults

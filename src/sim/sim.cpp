@@ -57,6 +57,8 @@ RenderState Sim::Sample() {
     r.accelLocal = a.accelLocal + (b.accelLocal - a.accelLocal) * u;
     r.headD = a.headD + (b.headD - a.headD) * u;
     r.vibPitch = Lerp(a.vibPitch, b.vibPitch, u); r.vibRoll = Lerp(a.vibRoll, b.vibRoll, u); r.vibHeave = Lerp(a.vibHeave, b.vibHeave, u);
+    r.bodyRoll = Lerp(a.bodyRoll, b.bodyRoll, u); r.bodyPitch = Lerp(a.bodyPitch, b.bodyPitch, u);
+    r.stabPitch = Lerp(a.stabPitch, b.stabPitch, u); r.stabRoll = Lerp(a.stabRoll, b.stabRoll, u);
     return r;
 }
 
@@ -175,7 +177,7 @@ void Sim::Run() {
             bool restart = restartReq_.exchange(false);
             if (doReset || restart) {
                 car_.Reset(track_->startPos, track_->startYaw);
-                vsteer_.Reset(); ashift_.Reset(); head_.Reset(); vib_.Reset();
+                vsteer_.Reset(); ashift_.Reset(); head_.Reset(); vib_.Reset(); body_.Reset(); stab_.Reset();
                 lastS = -1; halfway = false; lapStart = simTime_;
                 std::fill(curTrace.begin(), curTrace.end(), -1.f); cutThisLap = false; offT = 0;
                 std::lock_guard<std::mutex> g(stM_);
@@ -219,7 +221,7 @@ void Sim::Run() {
                 bool noProgress = autodrive_ && simTime_ - progT > 8;
                 if (flipTimer > 2 || behindTimer > 0.5 || stuckTimer > 3 || noProgress) {
                     V3 fw; V3 p = track_->At(gh.s, 0, &fw);
-                    car_.Reset(p, std::atan2(fw.x, fw.z)); head_.Reset(); vib_.Reset();
+                    car_.Reset(p, std::atan2(fw.x, fw.z)); head_.Reset(); vib_.Reset(); body_.Reset(); stab_.Reset();
                     flipTimer = behindTimer = stuckTimer = 0; progS = gh.s; progT = simTime_;
                     std::lock_guard<std::mutex> g(stM_); st_.resets++; st_.lapValid = false;
                 }
@@ -297,7 +299,11 @@ void Sim::Run() {
 
             // ---- render snapshot ----
             RenderState r;
-            r.time = QpcSeconds(); r.pos = car_.pos; r.rot = car_.rot; r.steerWheelDeg = car_.steerWheelDeg;
+            // timestamp = the wall-clock time this tick is due (t0 + steps x dt), not the time it was computed:
+            // after a late wake-up the loop runs 2-3 ticks back to back within ~50 us, and stamping them "now"
+            // squeezed 2-3 ms of motion into 50 us, so the interpolated pose jumped by up to a millisecond of
+            // travel (6 cm at 220 km/h, 0.06 deg at 60 deg/s of yaw): a judder that is worst while cornering.
+            r.time = t0 + steps * dt; r.pos = car_.pos; r.rot = car_.rot; r.steerWheelDeg = car_.steerWheelDeg;
             for (int k = 0; k < 4; k++) { r.travel[k] = car_.w[k].travel; r.spin[k] = car_.w[k].spin; r.steer[k] = car_.w[k].steer; }
             if (havePrev && !paused) {
                 V3 a = car_.rot.InvRot((car_.vel - prevVel) / dt);
@@ -322,7 +328,11 @@ void Sim::Run() {
                 vib_.Step(car_.vel, car_.angVel, car_.rot, V3{cp.eyeX, cp.eyeY, cp.eyeZ}, dt, paused);
                 double fsw[4]; for (int k = 0; k < 4; k++) fsw[k] = car_.w[k].fsAvg;
                 vib_.StepWheels(fsw, dt, paused);
-                r.vibPitch = vib_.pitch + vib_.buzzP; r.vibRoll = vib_.roll + vib_.buzzR; r.vibHeave = vib_.heave + vib_.buzzH;
+                r.vibPitch = vib_.pitchLf; r.vibRoll = vib_.rollLf; r.vibHeave = vib_.heave + vib_.buzzH;
+                double trv[4]; for (int k = 0; k < 4; k++) trv[k] = car_.w[k].travel;
+                if (!paused) body_.Step(trv, 0.5 * (car_.Params().front.track + car_.Params().rear.track), car_.Params().wheelbase, dt);
+                stab_.Step(car_.angVel, car_.rot, dt, paused);
+                r.bodyRoll = body_.roll; r.bodyPitch = body_.pitch; r.stabPitch = stab_.pitch; r.stabRoll = stab_.roll;
             }
             r.rpm = car_.tel.rpm; r.throttle = car_.tel.thrEff; r.speed = car_.tel.speed;
             Push(r);

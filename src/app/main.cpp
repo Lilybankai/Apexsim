@@ -10,6 +10,7 @@
 #include "../render/renderer.h"
 #include "../render/scene.h"
 #include "../sim/sim.h"
+#include "../sim/camera_motion.h"
 #include "../core/ini.h"
 #include "../core/log.h"
 #include "ui.h"
@@ -480,53 +481,26 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         // camera: eye in the car + seat offsets + head motion + body roll / pitch visibility
         const DisplaySettings& d = settings.disp;
         const bool rigidCam = motionShotRigid;   // -motionshots: the comparison frame without any of it
-        // Body roll / pitch visibility: the chassis roll and pitch from the suspension (a GT3 is stiff: ~0.7 deg
-        // of roll at 2.4 g, ~0.3 deg of dive at 2 g, invisible at the true FOV) scaled as drawn, car and view
-        // together, about a pivot near the roll centre under the CoG. 1 = physical, 0 = view locked to the road
-        // plane. Soft-limited (kerbs). Only the drawn pose changes; the wheels are seen only in the mirrors.
-        double bodyRollDeg = 0, bodyPitchDeg = 0, physRollDeg = 0, physPitchDeg = 0;
-        {
-            const double kb = (rigidCam ? 1.0 : Clamp(d.bodyMotion, 0.0, 5.0)) - 1;
-            const double trk = 0.5 * (cp.front.track + cp.rear.track);
-            const double rollZ = -std::atan(((rs.travel[FR] + rs.travel[RR]) - (rs.travel[FL] + rs.travel[RL])) * 0.5 / trk);   // + = rolled left
-            const double pitchX = std::atan(((rs.travel[FL] + rs.travel[FR]) - (rs.travel[RL] + rs.travel[RR])) * 0.5 / cp.wheelbase); // + = nose down
-            const double eR = 2.5 * kDeg * std::tanh(kb * rollZ / (2.5 * kDeg)), eP = 2.0 * kDeg * std::tanh(kb * pitchX / (2.0 * kDeg));
-            bodyRollDeg = (rollZ + eR) / kDeg; bodyPitchDeg = (pitchX + eP) / kDeg; physRollDeg = rollZ / kDeg; physPitchDeg = pitchX / kDeg;
-            if (std::fabs(eR) + std::fabs(eP) > 1e-7) {
-                const Quat E = Quat::AxisAngle({1, 0, 0}, eP) * Quat::AxisAngle({0, 0, 1}, eR);
-                const V3 P{0, 0.08 - cp.cogHeight, 0};
-                rs.pos = rs.pos + rs.rot.Rot(P - E.Rot(P));
-                rs.rot = rs.rot * E;
-            }
-        }
+        // Body roll / pitch visibility, gaze stabilisation, head motion and camera vibration: one composition
+        // shared with physics_test (src/sim/camera_motion.h), fed by the 1 kHz sim-thread filters
+        // (head_motion.h). The view's rotation carries only low-frequency motion; the fast ride is translation.
+        CamMotionSettings cms;
+        cms.bodyMotion = d.bodyMotion; cms.headMotion = d.headMotion; cms.headLat = d.headLat; cms.headLon = d.headLon;
+        cms.headVert = d.headVert; cms.camShake = d.camShake; cms.rigid = rigidCam;
+        CamMotionIn cmi; cmi.pos = rs.pos; cmi.rot = rs.rot; cmi.bodyRoll = rs.bodyRoll; cmi.bodyPitch = rs.bodyPitch;
+        cmi.stabPitch = rs.stabPitch; cmi.stabRoll = rs.stabRoll; cmi.headD = rs.headD;
+        cmi.vibPitch = rs.vibPitch; cmi.vibRoll = rs.vibRoll; cmi.vibHeave = rs.vibHeave;
+        const CamMotionOut cmo = ComposeCameraMotion(cmi, cms, cp);
+        rs.pos = cmo.pos; rs.rot = cmo.rot;   // the car is drawn with the visible body roll / pitch
         const V3 eyeB = scene.EyeBase(cp);   // the real car model has its own eye point (M6)
         V3 eyeL{eyeB.x + d.seatX / 100, eyeB.y + d.seatY / 100, eyeB.z + d.seatZ / 100};
-        // Head motion: spring-damper head driven by the g at the eye (src/sim/head_motion.h, 1 kHz in the sim
-        // thread, interpolated like the car pose). Per-channel strengths; the head pivots on the neck, so
-        // sway rolls it toward the outside of the corner (+ about Z = roll left), surge nods it (forward under
-        // braking = the view pitches down: the visible "dive"; back under power = "squat"), and a compression
-        // nods it slightly. Soft limits: 7 cm sway / surge, 5 cm heave, 4 deg roll, 5 deg pitch.
-        const double hmAll = rigidCam ? 0.0 : Clamp(d.headMotion, 0.0, 2.5);
-        auto soft = [](double x, double L) { return L * std::tanh(x / L); };
-        const V3 hd{rs.headD.x * Clamp(d.headLat, 0.0, 2.5) * hmAll, rs.headD.y * Clamp(d.headVert, 0.0, 2.5) * hmAll, rs.headD.z * Clamp(d.headLon, 0.0, 2.5) * hmAll};
-        const double headRollDeg = soft(-48 * hd.x, 4.0), headPitchDeg = soft(60 * hd.z - 40 * hd.y, 5.0);
-        V3 hm{soft(hd.x, 0.07), soft(hd.y, 0.05), soft(hd.z, 0.07)};
-        Quat headRot = rs.rot * Quat::AxisAngle({1, 0, 0}, headPitchDeg * kDeg) * Quat::AxisAngle({0, 0, 1}, headRollDeg * kDeg);
+        V3 hm = cmo.hm; Quat headRot = cmo.headRot;
+        const double headRollDeg = cmo.headRollDeg, headPitchDeg = cmo.headPitchDeg, bodyRollDeg = cmo.bodyRollDeg, bodyPitchDeg = cmo.bodyPitchDeg;
+        const double physRollDeg = cmo.physRollDeg, physPitchDeg = cmo.physPitchDeg;
         lastHead = {hm, headRollDeg, headPitchDeg, bodyRollDeg, bodyPitchDeg, physRollDeg, physPitchDeg};
         if (!rigidCam) {
             const double hv[7] = {hm.x, hm.y, hm.z, headRollDeg, headPitchDeg, bodyRollDeg, bodyPitchDeg};
             for (int k = 0; k < 7; k++) headMax[k] = std::max(headMax[k], std::fabs(hv[k]));
-        }
-        // Camera vibration, physically driven (sim thread, head_motion.h ChassisVib): the chassis' own 4-25 Hz
-        // motion through the seat / neck resonators plus the structure-borne 15-45 Hz buzz from the four
-        // suspension forces. No noise generator: what you see is the road, kerbs, bumps and shift shunts the
-        // car actually receives (busier on the old Mountain surface than on Conrod). The physical amplitudes
-        // are tiny, so the slider scales them for visibility (default 0.5 = x4), soft-limited for kerb strikes.
-        if (d.camShake > 0 && !rigidCam) {
-            const double k = 8.0 * Clamp(d.camShake, 0.0, 2.0);
-            auto lim = [](double x, double L) { return L * std::tanh(x / L); };
-            hm.y += lim(k * rs.vibHeave, 0.004);
-            headRot = headRot * Quat::AxisAngle({1, 0, 0}, lim(k * rs.vibPitch, 0.6) * kDeg) * Quat::AxisAngle({0, 0, 1}, lim(k * rs.vibRoll, 0.6) * kDeg);
         }
         // View pitch ("chin down" / up): turns the head about the eye, screens and all, so the triple-screen
         // geometry stays correct (Settings > Display). Look to apex (off by default): the head turns toward

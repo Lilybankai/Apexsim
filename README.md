@@ -204,8 +204,10 @@ On a static rig the view is the only motion cue. **Esc > Settings > Motion** has
     | Vertical | 3.5 cm per g change | 2.5 Hz, slightly bouncy | a slight nod at compressions |
 
   - Soft limits: 7 cm of sway and surge, 5 cm of heave, 4° of roll, 5° of pitch.
-- **Body roll / pitch visibility** (default 2.5): scales the car's suspension roll and pitch as drawn, with the cockpit and the view moving together so the horizon tilts. 1 = physical. A GT3 is stiff: on the autopilot lap it measures 0.7° of roll at 2.4 g and 0.27° of dive, which is invisible at the true FOV. 0 = the view stays level with the road.
-- **Camera vibration:** physically driven, no noise generator (`src/sim/head_motion.h` `ChassisVib`, 1 kHz in the sim thread). Two parts: the chassis' own 4-25 Hz motion (seat acceleration and pitch / roll acceleration) through seat and neck resonators, and the structure-borne 15-45 Hz buzz that the four suspension forces pass into the tub. Both stop at 45 Hz so the view can't alias. Default 0.5 shows them at 4x. Measured on the autopilot lap at speed: head nod about 0.004 degrees RMS on Conrod and 0.007 degrees on the Mountain, plus the buzz; kerbs and shifts come through too.
+- **Body roll / pitch visibility** (default 2.0): scales the car's suspension roll and pitch as drawn, with the cockpit and the view moving together so the horizon tilts. 1 = physical. A GT3 is stiff: on the autopilot lap it measures 0.7° of roll at 2.4 g and 0.23° of dive, which is invisible at the true FOV. 0 = the view stays level with the road. The attitude is low-passed at 2.5 Hz (the body's own roll / pitch modes), so wheel movement under a still body (texture, joints, kerb ridges, wheel hop) is not drawn as body rotation.
+- **Camera vibration** (default 0.35): physically driven, no noise generator (`src/sim/head_motion.h` `ChassisVib`, 1 kHz in the sim thread): the chassis' own 4-25 Hz motion through seat and neck resonators, and the structure-borne 15-45 Hz buzz from the four suspension forces. The fast part is shown as eye heave only (soft-limited to 2.5 mm); the view's rotation gets only the nod / roll below 5 Hz (soft-limited to 0.15°). See "Feel pass 2".
+- **Gaze stabilisation:** the view is counter-rotated by the part of the chassis' own pitch / roll above ~5 Hz (`GazeStab`), as a driver's eyes do (vestibulo-ocular reflex). The cockpit keeps its physical vibration in the view; the world outside stays steady.
+- The composition is one function shared by the renderer and `physics_test` (`src/sim/camera_motion.h`), so what is measured is what is drawn.
 - **View pitch** (Settings > Display, -15 to +10 degrees, default 0): turns the head about the eye, as if lowering or raising the chin. The screens turn with it, so the triple-screen projection stays correct. **Look to apex** (0-1, default off) turns the head toward where the front wheels point, smoothed over 0.25 s.
 
 ## Feel pass: tyres, force feedback, vibration, sound
@@ -226,6 +228,63 @@ On a static rig the view is the only motion cue. **Esc > Settings > Motion** has
 - **Sound:**
   - **Tyre squeal** pitch is set by the tyre and the road, not by how fast it slides. Below about 4 m/s of sliding the pitch is held while the level fades with the sliding speed. The old voice rose 12 % with slip speed and 35 % on a lock-up, so a skid to a stop slid in pitch like a toy. `audio_test -skid` checks a real-physics stop with ABS on and off.
   - **Body rumble** is a low 30-110 Hz band driven by the structure-borne vibration from the suspension forces. It follows the real road: about 1 dB louder on the Mountain and well up on kerbs.
+
+## Feel pass 2: a smooth view and a planted rear
+
+**1. High-frequency view jitter in corners and on kerbs.** `physics_test -trace camera` measures the view as drawn (the camera's world orientation and eye position over an autopilot lap, 4th-order high-pass at 8 Hz), split by source. Before this pass, in corners above 1.2 g: **0.124° RMS of rotation above 8 Hz (peaks 0.58°)**, with a sharp line at 12 Hz; on kerbs 0.121° RMS (peaks 0.35°). On a 7680 px triple that is ~5.6 px RMS and 26 px peaks of whole-image shake. Four causes, in order of size:
+
+- **Track surface (physics bug):** `Track::ProjectSeg` projected a point perpendicular to each straight 2 m chord. On the inside of a corner two neighbouring chords mapped the same point to stations about `t x heading change` apart (0.3 m at 5 m inside a 30 m radius), so the height, bank and kerb profile stepped at every station: a 2 m washboard on the inside of every tight corner. At Forrest's Elbow the inside front unloaded to 0 N 12 times a second. Now the projection is the exact inverse of `Track::At()`: the cross-section direction is interpolated between stations, exactly as the road mesh is built. The surface is continuous, and physics and the drawn road agree. The normal is interpolated too. The physical chassis' own HF rotation in corners fell from 0.019° to 0.0077° RMS, and the full view from 0.124° to 0.041°, before any camera change. Lap time unchanged.
+- **Vibration in rotation:** the seat / neck resonators (9 Hz) and the 15-45 Hz structure-borne buzz were drawn as pitch / roll at 4x. That was most of the rest. A driver's eyes cancel head rotation well past 10 Hz (vestibulo-ocular reflex), so drawing it is retinal slip a real driver never gets. The buzz is now heave only, and the nod / roll is low-passed at 5 Hz.
+- **Body roll / pitch visibility** was computed from raw suspension travel x2.5, which includes every wheel movement under a still body (kerb ridges, wheel hop). It is now the attitude low-passed at 2.5 Hz.
+- **Gaze stabilisation** of the chassis' own pitch / roll above 5 Hz (see above).
+- Also: the **render timestamps** are now the time each 1 ms tick is due, not the time it was computed. After a late wake-up the sim runs 2-3 ticks back to back, and stamping them "now" squeezed up to ~2 ms of motion into 50 µs, so the interpolated pose jumped by up to a millisecond of travel (6 cm at 220 km/h, 0.06° at 60°/s of yaw). The **autopilot's** steering feed-forward and line heading stepped at every 2 m station (a 12 Hz steering sawtooth of up to a quarter of the lock at Forrest's); both are interpolated now. That affects the `-autodrive` demo only.
+
+After (defaults: body visibility 2.0, vibration 0.35):
+
+| Above 8 Hz | Before rot. RMS / peak | After rot. RMS / peak | Before transl. RMS / peak | After transl. RMS / peak |
+|---|---|---|---|---|
+| Hell Corner | 0.079° / 0.25° | 0.0028° / 0.006° | 0.71 / 3.3 mm | 0.17 / 0.6 mm |
+| Forrest's Elbow | 0.186° / 0.55° | 0.011° / 0.055° | 1.47 / 4.8 mm | 0.32 / 1.6 mm |
+| the Chase | 0.060° / 0.35° | 0.0058° / 0.029° | 0.75 / 5.6 mm | 0.15 / 0.8 mm |
+| all corners > 1.2 g | 0.125° / 0.58° | 0.0078° / 0.052° | 1.08 / 5.7 mm | 0.22 / 2.4 mm |
+| kerbs | 0.166° / 0.35° | 0.017° / 0.029° | 2.43 / 5.6 mm | 0.30 / 0.8 mm |
+
+The remaining rotation is the physical chassis' own yaw and pitch, about 0.3 px RMS on the triples. Check: `[camera HF]` requires < 0.02° RMS in corners (~1 px on a 7680 px triple at ~45 px/deg) and < 0.04° RMS / 0.10° peak on kerbs. A kerb is now a damped rock of the body (2.5 Hz) plus a short heave judder of at most 2.5 mm. Saved settings keep their old values: press **Settings > Motion > Defaults** to get the new ones.
+
+**2. Rear too loose on turn-in.** New check `[turn-in]`: from a straight at 80 / 150 / 220 km/h the wheel is turned in 0.25 s to the lock of a steady ~85-90 % corner (1.3 / 1.5 / 1.7 g), three ways: holding speed, lifting off, and trail braking (35 % brake released over 1.2 s). It reports the rear / front slip angle ratio, the peak rear combined slip, body slip and yaw-rate overshoot.
+
+| Turn-in (aR/aF, rear rho, body slip) | 80 km/h | 150 km/h | 220 km/h |
+|---|---|---|---|
+| hold, before | 0.85, 0.39, 0.4° | 0.80, 0.42, 2.1° | 0.75, 0.41, 2.2° |
+| hold, after | 0.79, 0.38, 0.4° | 0.75, 0.41, 1.9° | 0.70, 0.40, 2.1° |
+| lift, before | 0.87, 0.39, 0.5° | 0.85, 0.48, 2.5° | 0.85, 0.54, 3.2° |
+| lift, after | 0.82, 0.38, 0.6° | 0.79, 0.46, 2.2° | 0.79, 0.50, 2.9° |
+| trail brake, before | 1.40, 0.73, 1.5° | **1.16, 2.70, 16.1° (spin)** | **1.01, 1.96, 12.7° (spin)** |
+| trail brake, after | 1.09, 0.44, 1.6° | 0.95, 0.65, 3.1° | 0.88, 0.72, 4.3° |
+
+Limits: hold / lift ratio < 0.90, rear rho < 0.80, body slip < 3.5°; trail braking ratio < 1.12, rho < 0.95, body slip < 4.5°; yaw overshoot < 45 %. The old `[trail braking]` check still asks that 40 % brake rotates the car more than a lift: +5 % yaw, 2.3° of body slip (before: +37 % and 6.4°, nearly gone).
+
+What changed, and why:
+
+- **Brake torque split (the main cause).** Each wheel had the same 4500 Nm capacity, so the 57 % brake bias was a 57 / 43 *torque* split. Under 1.3-2 g of braking the rear carries only about 30-38 % of the load, so any brake held into a corner saturated the rear tyres first: they lost their lateral grip and the car spun. In the real car the bias is a balance-bar *pressure* split, and the front 6-piston calipers on 390 mm discs make more torque per bar than the rear 4-piston on 380 mm. Now the caliper / disc capacities are front 5000, rear 3550 Nm: 57 % on the balance bar is 65 % of the torque at the front. Total torque per unit pedal is about unchanged (35.7 vs 36.6 m/s²).
+- **Rear tyre:** the rear slick is the bigger tyre (31/71-18 vs 30/68-18; Pirelli 325/705 vs 325/680 on 13" vs 12.5" rims). Reference load 3800 vs 3500 N, so the heavier, aero-loaded rear loses less friction to load sensitivity. Peak slip angle 6.8 vs 7.0°, for a slightly stiffer carcass. Before, both axles had the front tyre.
+- **Yaw inertia** 2300 to 2700 kg m² (dynamic index 0.76 to 0.9, typical of a long front-mid-engined GT car).
+- **Unchanged after measuring:**
+  - Rear toe-in (already 0.2° per wheel) and aero balance: 0.40 made the car more understeery without fixing trail braking.
+  - Rear ARB: softer moved the trail-brake spin from 150 to 220 km/h.
+  - Dampers, relaxation length and diff coast ramp: no effect on these scenarios.
+  - Tyre load sensitivity 0.17: lowering it to 0.13 only shaved the 220 km/h overshoot from 34 % to 32 %.
+- **Lap:** headless best 2:08.454 before, 2:08.384 after, 0 wall hits, 0 resets. G levels:
+  - lateral: fast corners up to 2.40 g, medium 1.53 g average, slow 1.48 g average. Slow corners read 1.60 g before only because of the washboard spikes.
+  - braking: 1.96 g peak from 283 km/h.
+  - balance: steady understeer ratio 0.85 / 0.59 / 0.47 at 100 / 180 / 250 km/h (was 0.88 / 0.64 / 0.53).
+
+  A re-bake of the line (`-bakeline`) predicts the same lap (126.55 vs 126.54 s), so `line.csv` is unchanged.
+- **Research basis:**
+  - BMW press releases: 2,917 mm wheelbase, 5,020 mm length, 12.5x18 / 13x18 rims. The EVO brought new front and rear ARBs, larger rear discs (390 mm 6-piston front, 380 mm 4-piston rear), a finer, easier-to-adjust differential, and "less tyre and brake wear … better and more consistent drivability".
+  - SRO BoP: 1265 kg homologation, about 1300-1320 kg with ballast, without driver.
+  - Bathurst 12h: pole 2:01.98 (van der Linde, M4, 2024); best M4 2:01.69 (2025) and 2:01.87 (2026, EVO).
+  - Driver guides (Coach Dave Academy) describe the car as long, stable in mid- and high-speed corners, turning in better than its length suggests and running brake bias "unusually far rearward". In our model that is only possible if the rear calipers make less torque than the fronts.
 
 `-motionshots` (with `-test -autodrive -shots`) saves pairs of screenshots on the first lap: one with the motion and the next frame with a rigid camera. The pairs are at braking into Hell Corner, the Skyline crest, the Dipper compression, the Conrod hump and the Chase. The numbers go to `shots\log.txt`.
 
@@ -288,7 +347,7 @@ more work best: any noise in a short loop becomes a repeating texture.
 
 ## Testing tools
 
-- `build\physics_test.exe` runs headless manoeuvres (skidpad, braking, acceleration, step steer, lift-off, walls) against GT3 targets, then the M3 feel tests: power oversteer with TC off/on (open loop and with a reacting driver), trail braking, a 260 km/h crest with a kink, flat and sausage kerbs, FFB torque vs front slip, counter-steer pull, tyre warm-up, and the M7 surface tests (surface map determinism, grip per surface type, micro-bump amplitude per section, road texture in the rim torque), the feel-pass checks (balance, tyre transient, FFB effect layers at their worst case, the road-texture layer and camera vibration by section), and three headless autopilot laps of Bathurst. `physics_test.exe -lap bathurst [-laps N]` runs only the laps (about 1 s per lap); `-bakeline bathurst` re-optimises the racing line (`line.csv`); `-trace brake|accel|po|lap` prints time series.
+- `build\physics_test.exe` runs headless manoeuvres (skidpad, braking, acceleration, step steer, lift-off, walls) against GT3 targets, then the M3 feel tests: power oversteer with TC off/on (open loop and with a reacting driver), trail braking, a 260 km/h crest with a kink, flat and sausage kerbs, FFB torque vs front slip, counter-steer pull, tyre warm-up, and the M7 surface tests (surface map determinism, grip per surface type, micro-bump amplitude per section, road texture in the rim torque), the feel-pass checks (balance, tyre transient, FFB effect layers at their worst case, the road-texture layer and camera vibration by section), three headless autopilot laps of Bathurst, and the feel pass 2 checks (turn-in stability at 80 / 150 / 220 km/h holding, lifting and trail braking; high-frequency camera rotation in corners and on kerbs). `-trace turnin` runs only the handling checks, `-trace camera` only the camera measurement (with the breakdown by source). `physics_test.exe -lap bathurst [-laps N]` runs only the laps (about 1 s per lap); `-bakeline bathurst` re-optimises the racing line (`line.csv`); `-trace brake|accel|po|lap` prints time series.
 - `build\audio_test.exe` renders the audio synth offline over a scripted drive with the real car physics, writes `build\audio_test.wav` and prints level, clipping, engine-order, tyre-slip and crossfade checks (plus the granular-engine checks when `data\sounds\engine\grains.bin` exists). `-granular` runs only those and writes the preview WAVs. `-device` only checks that the audio device opens and closes, silently.
 - `build\APEXSIM.exe -test -uishots` screenshots every menu screen, settings tab and wizard step (including the GPU test) to `build\shots\ui_*.png`. `-test -autodrive -robust` injects faults while driving (GPU device lost, input rescan, audio device closed, resizes, minimise) and logs the recovery to `apexsim.log`. More M5 flags: `-at <metres>` (start further along the track), `-hud -1|0|1`, `-vdash -1|0|1`, `-wizard`, `-dynres`.
 - `build\APEXSIM.exe -test -autodrive -shots [-triple] [-track test]` runs windowed with force feedback off. The autopilot laps the track and writes screenshots and a log to `build\shots\`. On Bathurst it shoots named corners on lap 1 and stops after the second (flying) lap; `log.txt` ends with a `final:` line (lap times, wall hits, resets).
