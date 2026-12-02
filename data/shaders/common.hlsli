@@ -50,6 +50,7 @@ SamplerState sClamp : register(s1);
 SamplerComparisonState sCmp : register(s2);
 SamplerState sPoint : register(s3);
 SamplerState sSky : register(s4);   // wrap U, clamp V (lat-long)
+SamplerState sRoad : register(s6);  // wrap, 16x anisotropic on Medium+ (road, kerb and verge surfaces)
 Texture2D noiseTex : register(t8);   // tileable fbm: r low, g mid, b high, a ridged
 
 static const float PI = 3.14159265;

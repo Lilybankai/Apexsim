@@ -266,6 +266,7 @@ void UiDrawPanels(UiContext& c, const SimStatus& st) {
             ch |= SliderD("View pitch (deg, - = chin down)", d.viewPitch, -15, 10, "%+.1f"); ch |= SliderD("Look to apex", d.apexLook, 0, 1, "%.2f");
             ch |= SliderD("Exposure", d.exposure, 0.3, 2.5, "%.2f");
             ch |= ImGui::Checkbox("V-sync", &d.vsync);
+            if (d.vsync) { bool half = d.vsyncInterval == 2; if (ImGui::Checkbox("  at half refresh (even pacing)", &half)) { d.vsyncInterval = half ? 2 : 1; ch = true; } }
             ImGui::TextDisabled("F11 toggles fullscreen.");
             ImGui::Separator();
             ImGui::TextDisabled("Graphics");

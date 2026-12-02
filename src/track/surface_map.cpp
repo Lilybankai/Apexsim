@@ -101,7 +101,8 @@ void SurfaceMap::Build(const Track& tr, const std::vector<double>& lineIn, const
                 } else { size_t k = 1; while (S[k] < s) k++; a = Lerp(A[k - 1], A[k], (s - S[k - 1]) / std::max(1e-6, S[k] - S[k - 1])); }
             }
             age_[r] = (float)Clamp(a, 0.0, 1.0);
-            rowd_[r] = Q(age_[r] * 255) | (Q(hw_[r] / 10.0 * 255) << 8);
+            // B: racing-line offset (t / 20 m + 0.5) for the shader (oil drips along the line in braking zones)
+            rowd_[r] = Q(age_[r] * 255) | (Q(hw_[r] / 10.0 * 255) << 8) | (Q((rLine[r] / 20.0 + 0.5) * 255) << 16);
         }
     }
 

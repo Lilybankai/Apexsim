@@ -1,4 +1,5 @@
 #include "scene.h"
+#include "texture.h"
 #include <cmath>
 #include <unordered_map>
 #include "../physics/car.h"
@@ -67,6 +68,9 @@ void Scene::BuildRoad(Renderer& r, const Track& t, const CarParams& cp) {
         }
         road_ = r.CreateMesh(m, 120);
     }
+    // road aggregate grain (procedural stones, tileable, full mips): t40
+    aggTex_ = r.AddTexture(MakeAggregateTexture(r.Device(), r.Ctx(), 1024));
+    if (aggTex_ >= 0) r.SetUserTexture(3, aggTex_);
     // road surface map -> textures (the exact bytes the tyres and audio sample): t38 cells, t39 per-row age
     if (!t.surf.Empty()) {
         surfTex_ = r.CreateTexture(SurfaceMap::kCols, t.surf.Rows(), t.surf.Cells().data(), false, true);
@@ -237,7 +241,8 @@ void Scene::BuildTerrain(Renderer& r, const Track& t) {
                         double nearWall = Clamp(1.0 - (wall - std::fabs(tt)) / 1.2, 0.0, 1.0);
                         double ao = 1.0 - 0.45 * nearWall;
                         double wearEdge = k == 0 ? 0.35 : 0.0;
-                        m.v.push_back(MkV(V3{q.x, g.h + 0.015 + 0.06 * k / K, q.z}, g.n, tt, sv, PackCol(1, wearEdge, 0, ao)));
+                        // aux = the road-side edge (m from the centreline): the shader puts tyre ruts, stones and the edge wear
+                        m.v.push_back(MkV(V3{q.x, g.h + 0.015 + 0.06 * k / K, q.z}, g.n, tt, sv, PackCol(1, wearEdge, 0, ao), ed));
                     }
                 }
                 for (int k = 0; k < K; k++) {

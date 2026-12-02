@@ -233,7 +233,7 @@ int ClampSettings(AppSettings& a) {
     D(d.exposure, 0.3, 2.5, dd.exposure);
     I(d.quality, 0, 3); D(d.dynTargetFps, 30, 360, dd.dynTargetFps); D(d.resScale, 0.5, 1.0, dd.resScale);
     I(d.timeOfDay, 0, 2); D(d.cloudCover, 0, 1, dd.cloudCover); D(d.haze, 0.3, 3, dd.haze); D(d.fpsTarget, 30, 360, dd.fpsTarget);
-    I(d.virtualDash, -1, 1); D(d.virtualDashCm, 0, 25, dd.virtualDashCm); I(d.hud, -1, 1);
+    I(d.virtualDash, -1, 1); D(d.virtualDashCm, 0, 25, dd.virtualDashCm); I(d.hud, -1, 1); I(d.vsyncInterval, 1, 2);
 
     DriveAssists& s = a.assist;
     D(s.steerSpeedSens, 0, 1, sd.steerSpeedSens); D(s.counterSteer, 0, 1, sd.counterSteer); D(s.steerSpeed, 0.5, 2, sd.steerSpeed);
@@ -327,7 +327,7 @@ void ProfileApply(AppSettings& live, const AppSettings& from, int cats, bool kee
     if (cats & (1 << PC_Graphics)) {
         d.quality = f.quality; d.dynRes = f.dynRes; d.dynTargetFps = f.dynTargetFps; d.resScale = f.resScale; d.fpsTarget = f.fpsTarget;
         d.timeOfDay = f.timeOfDay; d.cloudCover = f.cloudCover; d.haze = f.haze; d.exposure = f.exposure;
-        d.vsync = f.vsync; d.msaa = f.msaa; d.hud = f.hud; d.hudDelta = f.hudDelta;
+        d.vsync = f.vsync; d.vsyncInterval = f.vsyncInterval; d.msaa = f.msaa; d.hud = f.hud; d.hudDelta = f.hudDelta;
     }
     if (cats & (1 << PC_Display)) {
         d.mode = f.mode; d.screenWidthCm = f.screenWidthCm; d.screenHeightCm = f.screenHeightCm; d.bezelCm = f.bezelCm;

@@ -67,8 +67,8 @@ float4 PSMain(VSOut i) : SV_Target {
         case MAT_KERB: MatKerb(s, i.wp, i.uva, i.col); break;
         case MAT_GRASS: MatGround(s, i.wp, i.uva, i.col, false); break;
         case MAT_TERRAIN: MatGround(s, i.wp, i.uva, i.col, true); break;
-        case MAT_DIRT: MatDirt(s, i.wp, i.col); break;
-        case MAT_GRAVEL: MatGravel(s, i.wp, i.col); break;
+        case MAT_DIRT: MatDirt(s, i.wp, i.uva, i.col); break;
+        case MAT_GRAVEL: MatGravel(s, i.wp, i.uva, i.col); break;
         case MAT_CONCRETE: MatConcrete(s, i.wp, i.uva, i.col); break;
         case MAT_EMISSIVE: return float4(s.albedo * params.z, 1);
         case MAT_PAINT: MatPaint(s, i.wp, i.uva); break;

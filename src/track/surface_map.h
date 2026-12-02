@@ -12,7 +12,8 @@
 //   G patch   128 + 64 * signed distance to the nearest repair patch edge (m, negative inside, +-2 m)
 //   B brake   0..255 braking-zone intensity (ripples felt in the wheels, tyre marks in the shader)
 //   A seam    255 * distance to the nearest paving joint (m, 0..1): transverse run ends + lane joints
-// Per row (RGBA8): R age 0..1 (0 = fresh smooth asphalt, 1 = old bumpy surface), G half width / 10 m.
+// Per row (RGBA8): R age 0..1 (0 = fresh smooth asphalt, 1 = old bumpy surface), G half width / 10 m,
+//   B racing-line offset t / 20 m + 0.5 (shader only).
 // Paint (edge lines, start/finish line) is analytic from the half width: kPaint* constants, mirrored in
 // data/shaders/materials.hlsli (MatAsphalt).
 #include <cstdint>

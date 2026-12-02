@@ -19,7 +19,7 @@ static void BindAll(Ini& ini, AppSettings& a, bool load) {
     auto& d = a.disp; const char* s = "display";
     ini.Bind(s, "mode", d.mode, load); ini.Bind(s, "screenWidthCm", d.screenWidthCm, load); ini.Bind(s, "screenHeightCm", d.screenHeightCm, load);
     ini.Bind(s, "bezelCm", d.bezelCm, load); ini.Bind(s, "distanceCm", d.distanceCm, load); ini.Bind(s, "sideAngleDeg", d.sideAngleDeg, load);
-    ini.Bind(s, "fovScale", d.fovScale, load); ini.Bind(s, "vsync", d.vsync, load); ini.Bind(s, "msaa", d.msaa, load);
+    ini.Bind(s, "fovScale", d.fovScale, load); ini.Bind(s, "vsync", d.vsync, load); ini.Bind(s, "vsyncInterval", d.vsyncInterval, load); ini.Bind(s, "msaa", d.msaa, load);
     ini.Bind(s, "fullscreen", d.fullscreen, load);
     ini.Bind(s, "seatX", d.seatX, load); ini.Bind(s, "seatY", d.seatY, load); ini.Bind(s, "seatZ", d.seatZ, load);
     ini.Bind(s, "mirrorYawL", d.mirrorYawL, load); ini.Bind(s, "mirrorPitchL", d.mirrorPitchL, load);

@@ -360,6 +360,65 @@ data/sounds/engine/pops/*.wav  one-shot overrun pops/cracks (any number, up to 1
 Sparse sets are fine: outside a set's rpm range (+-30 %) the other set stands in for it. Loops of 1 s or
 more work best: any noise in a short loop becomes a repeating texture.
 
+## Speed pass: road texture you can read at speed
+
+The complaint was "it still feels slow". The view keeps the true geometric FOV; this pass adds the visual cues that real speed is read from.
+
+**Diagnosis (before):**
+
+- **Anisotropic filtering:** 8x on Medium / High / Ultra (4x on Low). From a ~1.0 m eye (measured 1.00-1.12 m above the road with the default seat), the road 8-20 m ahead is seen at 8:1-20:1 anisotropy, so at 8x the aggregate blurred along the direction of travel, exactly where it should stream past.
+- **Detail layer:** the close-range scan detail faded out between 7 and 21 m from the eye. From a GT3 seat the bonnet hides the road to about 8-10 m ahead, so in the centre screen it was almost never visible. In the side screens the road was a flat grey (see `conrod_side_road_before`).
+- **Mid-scale texture:** almost none. The tar snakes were sparse, and the joints and patches were rare. Nothing 0.3-3 m in size crossed the view at 20-100 m, so the optic flow had nothing to grip.
+- **Scale:** the scan is 2 m per tile with ~1 mm texels, and kerb blocks are 1 m. Both are right. Road widths come from OpenStreetMap / the DEM.
+- **Motion blur:** the shutter is 1/100 s and the blur is capped at 3 % of the screen height (43 px). At 280 km/h, anything within ~50 m abeam on the side screens is at the cap (at 150 km/h, within ~30 m). See "What to look for".
+- **Frame pacing:** the panels run at 180 Hz with v-sync on. Without G-SYNC, ~115 fps means each frame is shown for one or two refreshes at random, and that judder makes motion read slower.
+
+**Changes:**
+
+- **Road sampler:** a new sampler (s6) for the asphalt and kerbs, 16x on Medium and above. The global sampler stays at 8x: 16x on every texture cost 0.8 ms on High at 7680x1440; on the road alone it costs ~0.05 ms.
+- **Aggregate grain:** a procedural, tileable texture (`MakeAggregateTexture`, 1024², 0.8 m per tile). It has 2-6 mm crushed chips (light quartz, dark basalt, grey), binder and voids, with box-filtered mips. It is sampled once, rotated by atan(3/4), so it repeats only every 4 m along the road and cannot strobe at speed (the car moves 0.65 m per frame at 280 km/h). It replaces the 3-fetch scan detail layer and is skipped beyond 35 m, where its mips are flat. At speed it smears into fine streaks in the side screens.
+- **Mid-scale features** (all in `MatAsphalt`, the full path only; Low is unchanged):
+  - mottling at 0.3-1.5 m and 3-6 m, and darker stains
+  - crack-sealer "tar snakes": 3-6 cm meandering black bands, more on old sections, with a sheen but no sky reflection
+  - transverse thermal cracks at irregular 7 m spacing, some sealed and some open
+  - open hairline cracks on old sections
+  - lane joints and patch edges as wandering sealer bands
+  - lock-up skid-mark pairs (1.65 m track) in braking zones
+  - stronger, streaked braking-zone rubber
+  - oil drips and an oily strip down the middle of the racing line, mostly in braking zones (the line offset is now in the surface map's row texture, channel B)
+  - rubber marbles and small stones where the map says dust
+  - paint that is chipped where aggregate tops poke through, with grain and rubber on it
+- **Stability:** every thin feature uses an exact box-filtered coverage (`LineCov`) rather than a widening AA band. Curved cracks use the world distance to the iso-line from screen derivatives (`IsoDist`) and dots fade to their mean (`Spots`). A 1 cm crack fades out at distance instead of turning into a pixel-wide grey line that crawls. The layout comes from the surface map, so patches, joints, braking zones, rubber and dust match grip / FFB / audio. The cracks, snakes and drips are flush, purely visual features.
+- **Verges and kerbs:** the verge mesh now carries the road-side edge, and the dirt / grass verge shaders use it for:
+  - tyre ruts (two compacted bands a track apart, coming and going along the lap)
+  - stones thrown off the road
+  - dry clumps
+  - asphalt crumbs at the edge
+
+  Kerb paint has aggregate grain, chips and streaked rubber. Grass tufts are a little denser near the road edge and on dirt verges, so the nearest things to the car stream past on the side screens.
+- **Tree shadows:** checked, not changed. The cascades reach 160 / 220 / 260 m (Medium / High / Ultra), and near and mid trees cast shadows. The cockpit takes min(sun cascades, cockpit map), so tree shadows do cross the dash and bonnet. At midday (sun 58° up), only trees within ~10 m of the road on the sun side reach the tarmac (Conrod, the Esses). Golden hour gives long dappled shadows everywhere.
+- **V-sync at half refresh** (Settings > Graphics, `vsyncInterval=2`, a Graphics profile key): perfectly even pacing, e.g. 90 fps on a 180 Hz panel. It is not needed with G-SYNC / FreeSync. The log now records the display refresh rate.
+
+**Performance:** `-test -bench 7680x1440`, same session, A/B against the previous build with its own shaders. This PC was under more background load than in earlier passes (the baseline High was 113.7 fps, against 117-122 before).
+
+| 7680x1440 | Low | Medium | High | Ultra |
+|---|---|---|---|---|
+| before, avg fps | 172.9 | 121.7 | 113.7 | 106.7 |
+| after, avg fps | 171.8 | 120.3 | 112.7 | 105.6 |
+| main pass ms, before / after | 4.01 / 4.03 | 5.98 / 6.04 | 6.45 / 6.51 | 6.86 / 6.93 |
+
+The first attempt (16x on every texture, two aggregate layers) cost 11 fps on High; that is why the road has its own sampler.
+
+**What to look for:**
+
+- **Side screens:** at speed the road beside the car is fine streaky grain with mottling, and sealer lines whip past. Compare `conrod_side_road_before/after`.
+- **Centre:** tar snakes, transverse cracks and skid marks flow toward you from 20-100 m. There should be no shimmer or crawl on the far road: a thin crack fades out instead of flickering.
+- **Braking zones:** Hell Corner and the Chase have darker rubber, skid-mark pairs and oil spots down the line.
+- **Mountain:** older and more cracked than Conrod. Fresh Conrod has fewer cracks but the same grain and mottling.
+- **Frame pacing:** if motion still judders, try G-SYNC in the NVIDIA control panel (Surround supports it when all three panels do), or V-sync at half refresh.
+
+**Inspection:** `APEXSIM.exe -test -autodrive -speedshots [-shotres 7680x1440] [-preset N]` takes eight road / verge / shadow shots on the first lap (Hell braking, the Mountain close-up and verge, Reid Park and the Dipper trees, Conrod at speed and close-up, the Chase braking), each with its own look direction. It logs the eye height above the road and then exits. `-shotres WxH` renders those test shots offscreen at that size without the bench cycle.
+
 ## Testing tools
 
 - `build\physics_test.exe` runs headless manoeuvres (skidpad, braking, acceleration, step steer, lift-off, walls) against GT3 targets, then the M3 feel tests: power oversteer with TC off/on (open loop and with a reacting driver), trail braking, a 260 km/h crest with a kink, flat and sausage kerbs, FFB torque vs front slip, counter-steer pull, tyre warm-up, and the M7 surface tests (surface map determinism, grip per surface type, micro-bump amplitude per section, road texture in the rim torque), the feel-pass checks (balance, tyre transient, FFB effect layers at their worst case, the road-texture layer and camera vibration by section), three headless autopilot laps of Bathurst, and the feel pass 2 checks (turn-in stability at 80 / 150 / 220 km/h holding, lifting and trail braking; high-frequency camera rotation in corners and on kerbs). `-trace turnin` runs only the handling checks, `-trace camera` only the camera measurement (with the breakdown by source). `physics_test.exe -lap bathurst [-laps N]` runs only the laps (about 1 s per lap); `-bakeline bathurst` re-optimises the racing line (`line.csv`); `-trace brake|accel|po|lap` prints time series.

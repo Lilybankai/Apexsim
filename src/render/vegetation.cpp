@@ -618,12 +618,13 @@ void Vegetation::Build(Renderer& r, const Track& t) {
             double outer = wall < 40 ? wall - 0.18 : edge + 15;
             if (outer <= edge + 0.4) continue;
             double area = (outer - edge) * (sB - sA);
-            double dens = surf == SURF_GRASS ? 2.0 : (surf == SURF_DIRT ? 0.9 : 0.15);
+            double dens = surf == SURF_GRASS ? 2.0 : (surf == SURF_DIRT ? 1.2 : 0.15);
             int cnt = (int)(area * dens + gr.U());
             for (int c = 0; c < cnt; c++) {
                 double s = gr.R(sA, sB);
-                // more tufts away from the road edge (mown strip near the kerb), clumped
-                double f = std::sqrt(gr.U());
+                // more tufts away from the road edge (mown strip near the kerb), clumped; some right at the edge too: they are
+                // the nearest things to the car and stream past on the side screens
+                double f = std::pow(gr.U(), 0.75);
                 double tt = edge + 0.35 + (outer - edge - 0.35) * f;
                 V3 q = t.At(s, side * tt);
                 double patch = RoadNoise(q.x, q.z, 6.0);

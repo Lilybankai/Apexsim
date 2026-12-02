@@ -30,6 +30,9 @@ See data/textures/textures.txt for per-file details.
 - fabric_*    : "Fabric 030" (Fabric030) - ambientCG (Lennart Demes) - CC0
                 https://ambientcg.com/view?id=Fabric030
                 (albedo darkened in the build)
+- road aggregate grain (stones in binder) and all road markings, cracks, crack sealer, skid marks,
+  oil drips, marbles and verge ruts: generated procedurally at start-up / in the shaders
+  (src/render/texture.cpp MakeAggregateTexture, data/shaders/materials.hlsli). No external source.
 
 Licence texts: https://creativecommons.org/publicdomain/zero/1.0/
                https://polyhaven.com/license   https://docs.ambientcg.com/license/

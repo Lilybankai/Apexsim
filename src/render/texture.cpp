@@ -138,3 +138,99 @@ ID3D11ShaderResourceView* MakeNoiseTexture(ID3D11Device* dev, ID3D11DeviceContex
     t->Release();
     return srv;
 }
+
+// Road aggregate (procedural, tileable): stones of a dense-graded race asphalt (3-8 mm chips, a few light quartz
+// ones) packed in dark binder, with small voids and fine grit. One tile covers kAggTileM metres (the shader's scale).
+// R = albedo factor / 2 (mean exactly 1 after normalisation, so the far mips change nothing), G = height,
+// B/A = tangent-space normal x/y (0.5 = flat, +x along u, +y along v). Mips: box-filtered (GenerateMips), so the
+// grain fades to its mean with distance instead of shimmering.
+ID3D11ShaderResourceView* MakeAggregateTexture(ID3D11Device* dev, ID3D11DeviceContext* ctx, int N) {
+    const int G = 96;                       // stone cells per side (cell = N / G texels, ~8 mm at 0.8 m per tile)
+    const float cell = (float)N / G, mmPerTx = 800.0f / N;
+    struct Stone { float x, y, r, ax, ay, tone, h, h2, h3, ph; };
+    std::vector<Stone> st; st.reserve((size_t)G * G * 2);
+    std::vector<int> first((size_t)G * G + 1);
+    for (int cy = 0; cy < G; cy++) for (int cx = 0; cx < G; cx++) {
+        first[(size_t)cy * G + cx] = (int)st.size();
+        int seed = cy * G + cx;
+        int n = Hash2(cx, cy, 101) < 0.55f ? 1 : 2;
+        for (int k = 0; k < n; k++) {
+            Stone s;
+            s.x = (cx + 0.15f + 0.7f * Hash2(cx, cy, 200 + k)) * cell;
+            s.y = (cy + 0.15f + 0.7f * Hash2(cx, cy, 300 + k)) * cell;
+            float rr = Hash2(cx, cy, 400 + k);
+            s.r = (2.2f + 4.0f * rr * rr) / mmPerTx * (k ? 0.7f : 1.0f);   // radius 2.2-6.2 mm
+            float a = 6.2831853f * Hash2(cx, cy, 500 + k), asp = 0.55f + 0.45f * Hash2(cx, cy, 600 + k);
+            s.ax = std::cos(a); s.ay = std::sin(a); s.h = asp;
+            float t = Hash2(cx, cy, 700 + k);
+            s.tone = t < 0.12f ? 1.9f + 0.5f * Hash2(cx, cy, 800 + k)     // light quartz / limestone chips
+                   : t < 0.3f ? 0.55f + 0.2f * Hash2(cx, cy, 800 + k)     // dark basalt
+                   : 1.05f + 0.45f * Hash2(cx, cy, 800 + k);              // grey aggregate
+            s.h2 = 0.12f * Hash2(cx, cy, 900 + k); s.h3 = 0.10f * Hash2(cx, cy, 1000 + k); s.ph = 6.28f * Hash2(cx, cy, 1100 + k);
+            st.push_back(s);
+        }
+        (void)seed;
+    }
+    first[(size_t)G * G] = (int)st.size();
+    std::vector<float> alb((size_t)N * N), hgt((size_t)N * N);
+    double sum = 0;
+    for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) {
+        float px = x + 0.5f, py = y + 0.5f;
+        int cx = (int)(px / cell), cy = (int)(py / cell);
+        float bestH = 0, tone = 0;
+        for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+            int qx = cx + dx, qy = cy + dy;
+            float ox = 0, oy = 0;
+            if (qx < 0) { qx += G; ox = -(float)N; } else if (qx >= G) { qx -= G; ox = (float)N; }
+            if (qy < 0) { qy += G; oy = -(float)N; } else if (qy >= G) { qy -= G; oy = (float)N; }
+            size_t c = (size_t)qy * G + qx;
+            for (int i = first[c]; i < first[c + 1]; i++) {
+                const Stone& s = st[i];
+                float rx = px - (s.x + ox), ry = py - (s.y + oy);
+                float u = (rx * s.ax + ry * s.ay), v = (-rx * s.ay + ry * s.ax) / s.h;
+                const float d0 = (u * u + v * v) / (s.r * s.r);
+                if (d0 > 1.6f) continue;
+                float ang = std::atan2(v, u);
+                float rad = s.r * (1 + s.h2 * std::cos(3 * ang + s.ph) + s.h3 * std::cos(5 * ang - s.ph));   // angular, crushed chips
+                float d2 = (u * u + v * v) / (rad * rad);
+                if (d2 < 1) {
+                    float h = std::sqrt(1 - d2) * (0.6f + 0.4f * s.r * mmPerTx / 6.2f);
+                    if (h > bestH) { bestH = h; tone = s.tone * (0.85f + 0.15f * std::sqrt(1 - d2)); }
+                }
+            }
+        }
+        float grit = Hash2(x, y, 7) - 0.5f;
+        float a;
+        if (bestH > 0) a = tone * (1 + 0.12f * grit);
+        else {
+            // binder + fine sand; occasional voids (open texture) as dark pits
+            float pv = PNoise(px / 8.0f, py / 8.0f, N / 8, 31);
+            a = 0.42f + 0.18f * PNoise(px / 2.0f, py / 2.0f, N / 2, 37) + 0.2f * grit;
+            if (pv < 0.22f) { a *= 0.45f; bestH = -0.25f * (0.22f - pv) / 0.22f; }
+        }
+        alb[(size_t)y * N + x] = a; hgt[(size_t)y * N + x] = bestH; sum += a;
+    }
+    const float norm = (float)(sum / ((double)N * N));
+    std::vector<uint32_t> px((size_t)N * N);
+    auto c8 = [](float f) { return (uint32_t)std::lround(std::min(1.f, std::max(0.f, f)) * 255); };
+    for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) {
+        auto H = [&](int xx, int yy) { return hgt[(size_t)((yy + N) % N) * N + (xx + N) % N]; };
+        float gx = (H(x + 1, y) - H(x - 1, y)) * 0.5f, gy = (H(x, y + 1) - H(x, y - 1)) * 0.5f;
+        // slope per texel -> normal; the stones' height scale is ~1.5 mm, i.e. ~2 texels
+        // OpenGL convention like the scanned sets (y = up in the image, i.e. toward -v): ny = +dh/dv
+        float nx = -gx * 1.6f, ny = gy * 1.6f, l = std::sqrt(nx * nx + ny * ny + 1);
+        nx /= l; ny /= l;
+        float a = alb[(size_t)y * N + x] / norm;
+        px[(size_t)y * N + x] = c8(a * 0.5f) | (c8(0.5f + 0.5f * hgt[(size_t)y * N + x]) << 8) | (c8(0.5f + 0.5f * nx) << 16) | (c8(0.5f + 0.5f * ny) << 24);
+    }
+    D3D11_TEXTURE2D_DESC td{}; td.Width = td.Height = N; td.MipLevels = 0; td.ArraySize = 1; td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    ID3D11Texture2D* t = nullptr; ID3D11ShaderResourceView* srv = nullptr;
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &t))) return nullptr;
+    ctx->UpdateSubresource(t, 0, nullptr, px.data(), N * 4, 0);
+    dev->CreateShaderResourceView(t, nullptr, &srv);
+    ctx->GenerateMips(srv);
+    t->Release();
+    return srv;
+}

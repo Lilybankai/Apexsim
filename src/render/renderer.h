@@ -88,6 +88,7 @@ struct Quality {
     float vegLod0 = 30, vegLod1 = 100, vegImp = 200;   // tree LOD switch distances (m): full mesh, reduced mesh, 3D billboard -> flat impostor
     float resScale = 1; bool dynRes = false; float dynTargetFps = 120;
     int aniso = 8; bool bloom = true; bool cloudShadows = true;
+    int roadAniso = 16;            // road surfaces (sampler s6): from a ~1 m eye the road 10-20 m ahead is seen at 10:1-20:1
     bool interiorMirror = true;    // live interior rear-view mirror (4th mirror slot); off on Low
     bool cheapRoad = false;        // Low: asphalt with one scan sample and no procedural noise (materials.hlsli MatAsphalt)
     // speed / atmosphere (polish 2): particle pool (wheel dust, tyre smoke, edge dust), floating particulates around
@@ -139,7 +140,7 @@ public:
     const FrameParams& Frame() const { return fp_; }
     void End();                           // renders everything, resolves, tonemaps to the back buffer / offscreen target
     void BindBackBuffer();                // for ImGui
-    void Present(bool vsync);
+    void Present(int syncInterval);   // 0 = no v-sync (tearing allowed), 1 = every refresh, 2 = every second refresh
     bool SaveScreenshot(const std::wstring& pngPath); // final image -> PNG (call before Present)
     // mirror atlas (4 slots: rear camera, left, right, interior) -> PNG; stats[slot][0 lower half, 1 upper half] = fraction of ground-like pixels
     bool SaveMirrorAtlas(const std::wstring& pngPath, float stats[4][2]);
@@ -252,7 +253,7 @@ private:
     ID3D11DepthStencilState* dsLess_ = nullptr; ID3D11DepthStencilState* dsOff_ = nullptr; ID3D11DepthStencilState* dsSky_ = nullptr;
     ID3D11DepthStencilState* dsNoWrite_ = nullptr; ID3D11DepthStencilState* dsShadow_ = nullptr;
     ID3D11SamplerState* sampWrap_ = nullptr; ID3D11SamplerState* sampClamp_ = nullptr; ID3D11SamplerState* sampCmp_ = nullptr;
-    ID3D11SamplerState* sampPoint_ = nullptr; ID3D11SamplerState* sampSky_ = nullptr; ID3D11SamplerState* sampAniClamp_ = nullptr;
+    ID3D11SamplerState* sampPoint_ = nullptr; ID3D11SamplerState* sampSky_ = nullptr; ID3D11SamplerState* sampAniClamp_ = nullptr; ID3D11SamplerState* sampRoad_ = nullptr;
     ID3D11BlendState* blendOff_ = nullptr; ID3D11BlendState* blendA2C_ = nullptr; ID3D11BlendState* blendPremul_ = nullptr; ID3D11BlendState* blendAdd_ = nullptr;
     // GPU timing
     static const int kTq = 5, kTs = 7;

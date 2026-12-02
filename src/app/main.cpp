@@ -249,6 +249,12 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         if (benchW < 64 || benchH < 64) benchW = benchH = 0;
     }
     const bool bench = benchW > 0;
+    // -shotres WxH (test shots): render offscreen at that size (e.g. the 7680x1440 triple) without the bench cycle
+    if (const wchar_t* p = cmd ? wcsstr(cmd, L"-shotres ") : nullptr) {
+        if (!bench) swscanf(p + 9, L"%dx%d", &benchW, &benchH);
+        if (benchW < 64 || benchH < 64) benchW = benchH = 0;
+        else settings.disp.mode = 0;
+    }
     int benchLock = -1;   // -benchpreset N: the whole lap at one preset (profiling)
     if (const wchar_t* p = cmd ? wcsstr(cmd, L"-benchpreset ") : nullptr) benchLock = std::clamp(_wtoi(p + 13), 0, 3);
     if (bench) { test = true; autodrive = true; settings.disp.fullscreen = false; settings.ffb.enabled = false; settings.disp.vsync = false; settings.disp.dynRes = false; settings.disp.mode = 0; settings.readOnly = true; }
@@ -303,6 +309,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     gR.SetDebugView(debugView);
     Log("GPU: %s, %zu MB, %s, window %d x %d", gR.AdapterName().c_str(), gR.AdapterVramMB(), gR.MultiViewSupported() ? "single-pass multi-view" : "multi-pass views", gR.Width(), gR.Height());
     DisplayInfo dinfo = QueryDisplay(hwnd);
+    {   // frame pacing: with v-sync and no G-SYNC / FreeSync, fps below this rate alternates 1- and 2-refresh frames (judder)
+        DEVMODEW dm{}; dm.dmSize = sizeof dm;
+        if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm)) Log("display refresh %lu Hz, v-sync %d (interval %d)", dm.dmDisplayFrequency, (int)settings.disp.vsync, settings.disp.vsyncInterval);
+    }
     Log("display: %d monitor(s), this one %d x %d (%.0f x %.0f cm reported)%s", dinfo.monitors, dinfo.monW, dinfo.monH, dinfo.monWcm, dinfo.monHcm, dinfo.spanned ? ", spanned (Surround/Eyefinity)" : "");
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -401,6 +411,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     // compression, the Chase) one shot with head + body motion, the next frame the same place with a rigid
     // camera (no head motion, physical body roll/pitch), and the numbers in the log.
     const bool motionShots = flag(L"-motionshots");
+    // -speedshots (with -test -autodrive): road / verge / shadow inspection shots at fixed places on the first lap,
+    // each with its own look direction (yaw, pitch deg, + = right / down), then exit. Eye height is logged.
+    const bool speedShots = flag(L"-speedshots");
+    int speedShotIdx = 0, speedShotArmed = 0;
     bool motionShotRigid = false; int motionShotIdx = 0; double motionPk = 0; int motionPkFrames = 0;
     struct HeadView { V3 hm; double headRoll = 0, headPitch = 0, bodyRoll = 0, bodyPitch = 0, physRoll = 0, physPitch = 0; } lastHead;
     double headMax[7] = {};   // run maxima: |sway| |heave| |surge| (m), |head roll| |head pitch| |body roll| |body pitch| (deg)
@@ -673,6 +687,26 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
                 uiShot++; phase = 0; uiShotT = now + 0.3;
             }
         }
+        if (speedShots && !flatTest) {
+            struct SpeedAt { double s; const wchar_t* name; double yaw, pitch; };
+            static const SpeedAt sp[] = {{240, L"braking_hell", 0, 4}, {1150, L"mountain_close", 0, 14}, {1500, L"mountain_verge", 0, 9},
+                                         {2350, L"trees_reid", 0, 6}, {3700, L"trees_dipper", 0, 6}, {4300, L"conrod_speed", 0, 0},
+                                         {4950, L"conrod_close", 0, 12}, {5300, L"chase_braking", 0, 4}};
+            const int nSp = (int)(sizeof sp / sizeof sp[0]);
+            if (speedShotIdx >= nSp || st.laps > 0) gQuit = true;
+            else {
+                const SpeedAt& a = sp[speedShotIdx];
+                if (st.trackS >= a.s - 60 && st.trackS < a.s + 200) { camYaw = a.yaw; camPitch = a.pitch; speedShotArmed++; }
+                if (speedShotArmed > 4 && st.trackS >= a.s) {
+                    wchar_t p[96]; swprintf(p, 96, L"shots\\speed%d_%ls.png", speedShotIdx, a.name);
+                    gR.SaveScreenshot(p);
+                    const V3 road = track.At(st.trackS, st.trackT);
+                    Log("speedshot %ls: s=%.0f v=%.0f km/h, eye %.3f m above the road (t=%.2f), look %.0f,%.0f", a.name, st.trackS, st.tel.speed * 3.6,
+                        eyeW.y - road.y, st.trackT, a.yaw, a.pitch);
+                    speedShotIdx++; speedShotArmed = 0; camYaw = camPitch = 0;
+                }
+            }
+        }
         if (shots) {
             double el = now - tStart;
             if (tlog && el - logT >= 1.0) {
@@ -754,7 +788,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
                 if (st.laps >= 2 || el > 420) gQuit = true;
             }
         }
-        gR.Present(d.vsync);
+        gR.Present(d.vsync ? std::clamp(d.vsyncInterval, 1, 2) : 0);
     }
 
     if (bench) {

@@ -12,6 +12,7 @@ struct DisplaySettings {
     double sideAngleDeg = 0;    // 0 = auto (side screens face the eye)
     double fovScale = 1.0;      // 1 = geometrically correct; >1 widens (not recommended)
     bool vsync = true;
+    int vsyncInterval = 1;      // with v-sync: 1 = every refresh, 2 = every second refresh (even frame pacing, e.g. 90 fps on 180 Hz)
     int msaa = 4;
     bool fullscreen = true;
     // cm offsets of the eye point. Default = the user's own GT3 seating on the M4 build (2026-12-02):

@@ -115,7 +115,7 @@ Quality Quality::Preset(int p) {
         case 0: // Low: GTX 1660 class at 1080p
             q.msaa = 2; q.shadowRes = 1024; q.cascades = 2; q.shadowDist = 110; q.pcfTaps = 4; q.pcss = false;
             q.cockpitShadowRes = 1024; q.mirrorW = 320; q.mirrorH = 112; q.mirrorEvery = 2; q.mirrorDist = 180;
-            q.vegDensity = 0.45f; q.vegDist = 900; q.grassDist = 0; q.aniso = 4; q.bloom = true; q.cloudShadows = false; q.cheapRoad = true; q.interiorMirror = false;
+            q.vegDensity = 0.45f; q.vegDist = 900; q.grassDist = 0; q.aniso = 4; q.roadAniso = 4; q.bloom = true; q.cloudShadows = false; q.cheapRoad = true; q.interiorMirror = false;
             q.vegLod0 = 18; q.vegLod1 = 60; q.vegImp = 120;
             q.particleMax = 600; q.motes = 0; q.motionBlur = 0; q.sunShafts = false; q.grain = 0; break;
         case 1: // Medium
@@ -201,6 +201,11 @@ bool Renderer::Init(HWND hwnd, const Quality& q, int offW, int offH) {
     sm.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR; sm.AddressU = sm.AddressV = sm.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     dev_->CreateSamplerState(&sm, &sampClamp_);
     sm.AddressU = D3D11_TEXTURE_ADDRESS_WRAP; dev_->CreateSamplerState(&sm, &sampSky_);
+    {   // road surfaces (asphalt, kerbs, verges): their own anisotropy. From a ~1 m eye the road 10-20 m ahead is seen
+        // at 10:1-20:1, so at 8x its grain blurs along the direction of travel exactly where it should stream past
+        D3D11_SAMPLER_DESC sr{}; sr.Filter = D3D11_FILTER_ANISOTROPIC; sr.MaxAnisotropy = std::clamp(q.roadAniso, 1, 16); sr.MaxLOD = D3D11_FLOAT32_MAX;
+        sr.AddressU = sr.AddressV = sr.AddressW = D3D11_TEXTURE_ADDRESS_WRAP; dev_->CreateSamplerState(&sr, &sampRoad_);
+    }
     {   // anisotropic + clamp: the live car screens (atlas with mips, seen at an angle)
         D3D11_SAMPLER_DESC sa{}; sa.Filter = D3D11_FILTER_ANISOTROPIC; sa.MaxAnisotropy = 8; sa.MaxLOD = D3D11_FLOAT32_MAX;
         sa.AddressU = sa.AddressV = sa.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP; dev_->CreateSamplerState(&sa, &sampAniClamp_);
@@ -482,6 +487,12 @@ void Renderer::SetQuality(const Quality& q) {
         sm.AddressU = sm.AddressV = sm.AddressW = D3D11_TEXTURE_ADDRESS_WRAP; sm.MaxLOD = D3D11_FLOAT32_MAX;
         dev_->CreateSamplerState(&sm, &sampWrap_);
     }
+    if (old.roadAniso != q.roadAniso) {
+        SAFE_RELEASE(sampRoad_);
+        D3D11_SAMPLER_DESC sm{}; sm.Filter = D3D11_FILTER_ANISOTROPIC; sm.MaxAnisotropy = std::clamp(q.roadAniso, 1, 16);
+        sm.AddressU = sm.AddressV = sm.AddressW = D3D11_TEXTURE_ADDRESS_WRAP; sm.MaxLOD = D3D11_FLOAT32_MAX;
+        dev_->CreateSamplerState(&sm, &sampRoad_);
+    }
     if (!q.dynRes) resScale_ = q.resScale;
 }
 
@@ -518,7 +529,7 @@ void Renderer::Shutdown() {
     SAFE_RELEASE(psPart_); SAFE_RELEASE(psShaftMask_); SAFE_RELEASE(psShaftBlur_); SAFE_RELEASE(psToneFx_);
     SAFE_RELEASE(rs_); SAFE_RELEASE(rsShadow_); SAFE_RELEASE(rsNoMs_);
     SAFE_RELEASE(dsLess_); SAFE_RELEASE(dsOff_); SAFE_RELEASE(dsSky_); SAFE_RELEASE(dsNoWrite_); SAFE_RELEASE(dsShadow_);
-    SAFE_RELEASE(sampWrap_); SAFE_RELEASE(sampClamp_); SAFE_RELEASE(sampCmp_); SAFE_RELEASE(sampPoint_); SAFE_RELEASE(sampSky_); SAFE_RELEASE(sampAniClamp_);
+    SAFE_RELEASE(sampWrap_); SAFE_RELEASE(sampClamp_); SAFE_RELEASE(sampCmp_); SAFE_RELEASE(sampPoint_); SAFE_RELEASE(sampSky_); SAFE_RELEASE(sampAniClamp_); SAFE_RELEASE(sampRoad_);
     SAFE_RELEASE(blendOff_); SAFE_RELEASE(blendA2C_); SAFE_RELEASE(blendPremul_); SAFE_RELEASE(blendAdd_);
     for (int i = 0; i < kTq; i++) { SAFE_RELEASE(tqDisjoint_[i]); for (int j = 0; j < kTs; j++) SAFE_RELEASE(tq_[i][j]); }
     SAFE_RELEASE(sc_); SAFE_RELEASE(ctx_); SAFE_RELEASE(dev_);
@@ -1094,8 +1105,8 @@ void Renderer::End() {
 
     ID3D11Buffer* cbs[4] = {cbFrame_, cbView_, cbObj_, cbPost_};
     ctx_->VSSetConstantBuffers(0, 4, cbs); ctx_->PSSetConstantBuffers(0, 4, cbs);
-    ID3D11SamplerState* ss[6] = {sampWrap_, sampClamp_, sampCmp_, sampPoint_, sampSky_, sampAniClamp_};
-    ctx_->VSSetSamplers(0, 6, ss); ctx_->PSSetSamplers(0, 6, ss);
+    ID3D11SamplerState* ss[7] = {sampWrap_, sampClamp_, sampCmp_, sampPoint_, sampSky_, sampAniClamp_, sampRoad_};
+    ctx_->VSSetSamplers(0, 7, ss); ctx_->PSSetSamplers(0, 7, ss);
     ctx_->VSSetShaderResources(8, 1, &noiseSrv_);
 
     // ---- sky LUT + irradiance ----
@@ -1546,10 +1557,11 @@ bool Renderer::SaveScreenshot(const std::wstring& path) {
     return ok;
 }
 
-void Renderer::Present(bool vsync) {
+void Renderer::Present(int syncInterval) {
+    const bool vsync = syncInterval > 0;
     if (offscreen_) {
         float c[4] = {0.02f, 0.02f, 0.03f, 1}; ctx_->ClearRenderTargetView(bbRtv_, c);
     }
-    HRESULT hr = sc_->Present(vsync ? 1 : 0, (!vsync && tearing_) ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    HRESULT hr = sc_->Present(vsync ? std::min(syncInterval, 4) : 0, (!vsync && tearing_) ? DXGI_PRESENT_ALLOW_TEARING : 0);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) deviceLost_ = true;
 }

@@ -717,6 +717,11 @@ void Menu::GraphicsPage(MenuContext& c, bool wizard) {
     if (!d.dynRes) { if (SliderD("Resolution scale", d.resScale, 0.5, 1.0, "%.2f")) { ch = true; c.qualityChanged = true; } }
     else Hint("Lowers the render resolution (down to 60 %%) only when the GPU cannot hold %.0f fps.", d.dynTargetFps);
     ch |= ImGui::Checkbox("V-sync", &d.vsync);
+    if (d.vsync) {
+        bool half = d.vsyncInterval == 2;
+        if (ImGui::Checkbox("V-sync at half the refresh rate (even frame pacing)", &half)) { d.vsyncInterval = half ? 2 : 1; ch = true; }
+        Hint("Without G-SYNC / FreeSync, a frame rate below the refresh rate shows some frames for one refresh and some for two: motion judders and reads slower. Half rate (e.g. 90 fps on a 180 Hz panel) is perfectly even. Not needed with G-SYNC / FreeSync.");
+    }
     if (!wizard) {
         ImGui::Separator();
         const char* tods[] = {"Morning", "Midday", "Golden hour"};
