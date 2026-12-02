@@ -3,6 +3,7 @@
 #include "vegetation.h"
 #include "trackside.h"
 #include "cockpit.h"
+#include "car_model.h"
 #include "../track/track.h"
 #include "../physics/car_params.h"
 #include "../sim/sim.h"
@@ -13,10 +14,16 @@ class Scene {
 public:
     void Build(Renderer& r, const Track& t, const CarParams& cp);
     void Draw(Renderer& r, const RenderState& s, const CarParams& cp, const SimStatus& st);
-    void SetDashLift(double m) { cockpit_.SetDashLift(m); }
-    double DashLiftFor(double angleBelowDeg) const { return cockpit_.LiftFor(angleBelowDeg); }
-    void SetEyeOffset(const V3& off) { cockpit_.SetEyeOffset(off); }
-    void SetMirrorTrim(int k, double yawDeg, double pitchDeg) { cockpit_.SetMirrorTrim(k, yawDeg, pitchDeg); }
+    void SetDashLift(double m) { cockpit_.SetDashLift(m); model_.SetDashLift(m); }
+    double DashLiftFor(double angleBelowDeg) const { return model_.Loaded() ? model_.LiftFor(angleBelowDeg) : cockpit_.LiftFor(angleBelowDeg); }
+    void SetEyeOffset(const V3& off) { cockpit_.SetEyeOffset(off); model_.SetEyeOffset(off); }
+    void SetMirrorTrim(int k, double yawDeg, double pitchDeg) { cockpit_.SetMirrorTrim(k, yawDeg, pitchDeg); model_.SetMirrorTrim(k, yawDeg, pitchDeg); }
+    // the real car model (M6) is used when present; else the procedural cockpit
+    bool CarModelLoaded() const { return model_.Loaded(); }
+    const CarModel& Model() const { return model_; }
+    // default eye point (car space, before the seat offsets): the model's own when it is loaded
+    V3 EyeBase(const CarParams& cp) const { return model_.Loaded() ? model_.EyeBase() : V3{cp.eyeX, cp.eyeY, cp.eyeZ}; }
+    void SetUseModel(bool on) { useModel_ = on; }
 private:
     void BuildRoad(Renderer& r, const Track& t, const CarParams& cp);
     void BuildTerrain(Renderer& r, const Track& t);
@@ -27,4 +34,6 @@ private:
     Vegetation vegetation_;
     Trackside trackside_;
     Cockpit cockpit_;
+    CarModel model_;
+    bool useModel_ = true;
 };

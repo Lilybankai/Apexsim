@@ -2,6 +2,8 @@
 #include "vertex.hlsli"
 #include "materials_veg.hlsli"
 
+Texture2D gltfBaseS : register(t41);   // glTF base colour (alpha-tested car parts)
+
 struct SOut {
     float4 pos : SV_Position;
     float2 uv : UV;
@@ -31,5 +33,6 @@ void PSShadowAlpha(SOut i) {
     int mat = (int)(params.w + 0.5);
     float a = 1;
     if (mat == MAT_FOLIAGE || mat == MAT_IMPOSTOR) a = FoliageAlpha(i.uv, i.variant);
+    else if (mat == MAT_GLTF && ((uint)(matP.x + 0.5) & 1)) a = gltfBaseS.Sample(sWrap, i.uv).a * color.a;
     clip(a - 0.5);
 }

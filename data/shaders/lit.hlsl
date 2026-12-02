@@ -77,6 +77,8 @@ float4 PSMain(VSOut i) : SV_Target {
         case MAT_METAL: MatMetal(s, i.wp, i.uva); break;
         case MAT_RUBBER: MatRubber(s, i.wp, i.uva); break;
         case MAT_PLASTIC: MatPlastic(s, i.wp, i.uva); break;
+        case MAT_GLTF: MatGltf(s, i.wp, i.uva); break;
+        case MAT_LED: MatLed(s, i.uva, i.col); break;
         case MAT_SCREEN: MatScreen(s, i.wp, i.uva); break;
         case MAT_MIRROR: MatMirror(s, i.wp, i.uva); break;
         case MAT_SIGN: MatSign(s, i.uva); break;

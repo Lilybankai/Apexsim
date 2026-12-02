@@ -114,6 +114,7 @@ Textures (data/textures): CC0 1.0 scans from Poly Haven and ambientCG (Lennart D
 Libraries:
   Dear ImGui (c) 2014-2024 Omar Cornut - MIT licence (licenses/dear_imgui_LICENSE.txt)
   miniaudio by David Reid - public domain or MIT-0 (licenses/miniaudio_LICENSE.txt)
+  cgltf (c) 2018-2021 Johannes Kuhlmann - MIT licence (licenses/cgltf_LICENSE.txt)
 
 Names: "Mount Panorama" and "Bathurst" are used only to describe the real-world location the
 public track data comes from. No affiliation with or endorsement by any circuit, series,

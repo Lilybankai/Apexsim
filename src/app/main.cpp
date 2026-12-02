@@ -234,6 +234,11 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     if (const wchar_t* p = cmd ? wcsstr(cmd, L"-vdash ") : nullptr) settings.disp.virtualDash = std::clamp(_wtoi(p + 7), -1, 1);
     if (test && !flag(L"-dynres")) settings.disp.dynRes = false;   // test shots / logs: fixed resolution unless asked
     const bool multiPass = flag(L"-multipass");
+    // -camlook yaw,pitch (deg, + = right / down): turn the view for inspection shots (not a driving option)
+    double camYaw = 0, camPitch = 0;
+    if (const wchar_t* p = cmd ? wcsstr(cmd, L"-camlook ") : nullptr) swscanf(p + 9, L"%lf,%lf", &camYaw, &camPitch);
+    // -nomodel: ignore the local car model (procedural cockpit), e.g. for A/B benchmarks
+    if (flag(L"-nomodel")) _putenv("APEXSIM_NOMODEL=1");
     const bool quick = flag(L"-quick");
     // -fovscale X: widen the view for inspecting the cockpit in test screenshots (not geometrically correct)
     if (const wchar_t* p = cmd ? wcsstr(cmd, L"-fovscale ") : nullptr) settings.disp.fovScale = Clamp(_wtof(p + 10), 0.5, 3.0);
@@ -466,7 +471,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
 
         // camera: eye in the car + seat offsets + G-driven head motion
         const DisplaySettings& d = settings.disp;
-        V3 eyeL{cp.eyeX + d.seatX / 100, cp.eyeY + d.seatY / 100, cp.eyeZ + d.seatZ / 100};
+        const V3 eyeB = scene.EyeBase(cp);   // the real car model has its own eye point (M6)
+        V3 eyeL{eyeB.x + d.seatX / 100, eyeB.y + d.seatY / 100, eyeB.z + d.seatZ / 100};
         V3 hm = rs.accelLocal * (-0.0016 * d.headMotion);
         hm = V3{Clamp(hm.x, -0.04, 0.04), Clamp(hm.y * 0.5, -0.02, 0.02), Clamp(hm.z, -0.04, 0.04)};
         // high-frequency camera vibration: road / kerb texture (high-passed suspension velocity from the
@@ -481,6 +487,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
             headRot = rs.rot * Quat::AxisAngle({1, 0, 0}, ampDeg * kDeg * n(0.0)) * Quat::AxisAngle({0, 0, 1}, 0.6 * ampDeg * kDeg * n(1.3));
         }
         V3 eyeW = rs.pos + rs.rot.Rot(eyeL + hm);
+        if (camYaw != 0 || camPitch != 0) headRot = headRot * Quat::AxisAngle({0, 1, 0}, camYaw * kDeg) * Quat::AxisAngle({1, 0, 0}, camPitch * kDeg);
         // ---- benchmark: cycle presets in 2 s slices over a lap, collect frame + GPU times per preset ----
         if (bench) {
             double el = now - tStart;

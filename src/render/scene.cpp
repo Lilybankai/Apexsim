@@ -27,7 +27,7 @@ void Scene::Build(Renderer& r, const Track& t, const CarParams& cp) {
     BuildTerrain(r, t);
     BuildWalls(r, t);
     trackside_.Build(r, t);
-    cockpit_.Build(r, cp);
+    if (!useModel_ || !model_.Build(r, cp)) cockpit_.Build(r, cp);
 }
 
 // ---------------- road + kerbs: lateral subdivisions carry the baked racing-line rubber and edge AO ----------------
@@ -308,5 +308,6 @@ void Scene::Draw(Renderer& r, const RenderState& s, const CarParams& cp, const S
     if (fencePosts_ >= 0) r.Draw(fencePosts_, M4::Identity(), metal);
     vegetation_.Draw(r);
     trackside_.Draw(r);
-    cockpit_.Draw(r, s, cp, st);
+    if (model_.Loaded()) model_.Draw(r, s, cp, st);
+    else cockpit_.Draw(r, s, cp, st);
 }

@@ -77,6 +77,8 @@ static const float PI = 3.14159265;
 #define MAT_GRASSBLADE 21
 #define MAT_IMPOSTOR 22
 #define MAT_PLASTIC 23
+#define MAT_GLTF 24
+#define MAT_LED 25
 
 float Hash(float2 p) {
     p = frac(p * float2(123.34, 456.21));

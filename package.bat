@@ -40,6 +40,7 @@ rem data without local-only assets (robocopy exit codes below 8 are success)
 robocopy data "!OUT!\data" /E /XD "%CD%\data\sounds" model /XF *.tmp /NFL /NDL /NJH /NJS /NP >nul
 if errorlevel 8 goto :fail
 if exist "!OUT!\data\sounds" ( echo data\sounds must not be in the base copy & goto :fail )
+if exist "!OUT!\data\cars\bmw_m4_gt3\model" ( echo the car model must not be in the base copy & goto :fail )
 copy /y tools\package\README_PLAYER.txt "!OUT!\README_PLAYER.txt" >nul || goto :fail
 mkdir "!OUT!\licenses"
 copy /y tools\package\licenses\*.txt "!OUT!\licenses\" >nul || goto :fail
@@ -58,7 +59,13 @@ if "%PRIVATE%"=="1" (
     robocopy "!APEXSIM_ASSETS!\bmw_m4_gt3_evo" "!OUT!\data\cars\bmw_m4_gt3\model" /E /NFL /NDL /NJH /NJS /NP >nul
     if errorlevel 8 goto :fail
     copy /y tools\package\private\LICENSE_NOTE.txt "!OUT!\data\cars\bmw_m4_gt3\model\LICENSE_NOTE.txt" >nul
-    echo   + data\cars\bmw_m4_gt3\model ^(loaded from M6^)
+    rem the preprocessed model cache (geometry + BC7/BC5 textures), so the first start does not rebake
+    if exist data\cars\bmw_m4_gt3\model\cache\car.bin (
+      robocopy data\cars\bmw_m4_gt3\model\cache "!OUT!\data\cars\bmw_m4_gt3\model\cache" car.bin *.dds /NFL /NDL /NJH /NJS /NP >nul
+      if errorlevel 8 goto :fail
+      echo   + data\cars\bmw_m4_gt3\model\cache ^(preprocessed^)
+    )
+    echo   + data\cars\bmw_m4_gt3\model ^(the real car model, M6^)
   ) else echo   ^(no car model found in !APEXSIM_ASSETS!\bmw_m4_gt3_evo^)
   copy /y tools\package\private\README_PRIVATE.txt "!OUT!\README_PRIVATE.txt" >nul || goto :fail
   copy /y tools\package\private\LICENSE_NOTE.txt "!OUT!\LICENSE_NOTE.txt" >nul || goto :fail

@@ -128,6 +128,37 @@ void MatPlastic(inout Surface s, float3 wp, float3 uva) {
     else CabinBoost(s, wp, uva.z);
 }
 
+// ---------------- glTF PBR (the real car model): base colour x factor (alpha), metal-roughness (G rough, B metal) x
+// factors, tangent-free normal map, emissive. matP.x = texture bits (1 base, 2 normal, 4 metal-roughness, 8 emissive),
+// matP.y = normal scale, matP.z = emissive from the base colour (backlit legends / buttons). aux = baked sky visibility.
+Texture2D gltfBase : register(t41);
+Texture2D gltfNormal : register(t42);
+Texture2D gltfMR : register(t43);
+Texture2D gltfEmis : register(t44);
+void MatGltf(inout Surface s, float3 wp, float3 uva) {
+    uint bits = (uint)(matP.x + 0.5);
+    float2 uv = uva.xy;
+    s.alpha = color.a;
+    if (bits & 1) { float4 t = gltfBase.Sample(sWrap, uv); s.albedo *= t.rgb; s.alpha *= t.a; }
+    if (bits & 4) { float3 mr = gltfMR.Sample(sWrap, uv).rgb; s.rough *= mr.g; s.metal *= mr.b; }
+    s.rough = clamp(s.rough, 0.08, 1); s.metal = saturate(s.metal);
+    if (bits & 2) { float2 nxy = gltfNormal.Sample(sWrap, uv).rg * 2 - 1; s.N = PerturbNormal(s.N, wp, uv, nxy, matP.y); }
+    if (bits & 8) s.emissive += gltfEmis.Sample(sWrap, uv).rgb * params.z;
+    else if (matP.z > 0) s.emissive += s.albedo * matP.z;
+    CabinBoost(s, wp, uva.z);
+}
+
+// ---------------- indicator / shift LEDs: uva.z = LED index (0..23) in this draw, matP.x = lit bitmask,
+// matP.y = 1: every lit LED flashes blue (limiter); vertex colour = the LED's own lit colour; params.z = brightness
+void MatLed(inout Surface s, float3 uva, float4 vcol) {
+    uint idx = (uint)(uva.z + 0.5);
+    uint mask = (uint)(matP.x + 0.5);
+    bool on = ((mask >> idx) & 1u) != 0;
+    float3 lit = matP.y > 0.5 ? float3(0.12, 0.30, 1.0) : pow(abs(vcol.rgb), 2.2);
+    s.albedo = 0.015; s.rough = 0.12; s.spec = 1; s.metal = 0; s.ao = 1;
+    s.emissive = lit * params.z * (on ? 1.0 : 0.006);   // unlit: a faint tint of the coloured lens
+}
+
 // ---------------- screens: matP = uv rect (u0, v0, u1, v1) in the display atlas; emissive brightness = params.z
 SamplerState sAniClamp : register(s5);
 float3 DisplaySample(float2 uv) { return displayTex.SampleBias(sAniClamp, uv, -0.5).rgb; }   // mipped 2x atlas, slightly sharp

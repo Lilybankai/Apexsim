@@ -26,9 +26,9 @@ cl %CF% tools\audio_test.cpp src\audio\audio.cpp src\audio\miniaudio_impl.cpp %C
 
 rem ---- game ----
 set IMGUI=third_party\imgui\imgui.cpp third_party\imgui\imgui_draw.cpp third_party\imgui\imgui_tables.cpp third_party\imgui\imgui_widgets.cpp third_party\imgui\imgui_impl_win32.cpp third_party\imgui\imgui_impl_dx11.cpp
-set APP=src\app\main.cpp src\app\settings.cpp src\app\ui.cpp src\app\menu.cpp src\core\log.cpp src\platform\input.cpp src\ffb\ffb.cpp src\sim\sim.cpp src\render\renderer.cpp src\render\texture.cpp src\render\mesh.cpp src\render\scene.cpp src\render\vegetation.cpp src\render\trackside.cpp src\render\cockpit.cpp src\app\displays.cpp src\audio\audio.cpp src\audio\miniaudio_impl.cpp
+set APP=src\app\main.cpp src\app\settings.cpp src\app\ui.cpp src\app\menu.cpp src\core\log.cpp src\platform\input.cpp src\ffb\ffb.cpp src\sim\sim.cpp src\render\renderer.cpp src\render\texture.cpp src\render\mesh.cpp src\render\scene.cpp src\render\vegetation.cpp src\render\trackside.cpp src\render\cockpit.cpp src\render\car_model.cpp src\app\displays.cpp src\audio\audio.cpp src\audio\miniaudio_impl.cpp
 if exist src\app\main.cpp (
-  cl %CF% %APP% %CORE% %IMGUI% /Fo:build\obj\ /Fe:build\APEXSIM.exe /link %LOPT% /SUBSYSTEM:WINDOWS user32.lib gdi32.lib d3d11.lib dxgi.lib d3dcompiler.lib dinput8.lib dxguid.lib xinput.lib winmm.lib ole32.lib || goto :fail
+  cl %CF% %APP% %CORE% %IMGUI% /Fo:build\obj\ /Fe:build\APEXSIM.exe /link %LOPT% /SUBSYSTEM:WINDOWS user32.lib gdi32.lib d3d11.lib dxgi.lib d3dcompiler.lib dinput8.lib dxguid.lib xinput.lib winmm.lib ole32.lib windowscodecs.lib || goto :fail
 )
 echo BUILD OK
 exit /b 0

@@ -20,14 +20,18 @@ enum MatId {
     MAT_CONCRETE = 7, MAT_DIRT = 8, MAT_GRAVEL = 9, MAT_FOLIAGE = 10, MAT_BARK = 11, MAT_FENCE = 12,
     MAT_CARBON = 13, MAT_FABRIC = 14, MAT_METAL = 15, MAT_RUBBER = 16, MAT_SCREEN = 17, MAT_MIRROR = 18,
     MAT_SIGN = 19, MAT_TERRAIN = 20, MAT_GRASSBLADE = 21, MAT_IMPOSTOR = 22, MAT_PLASTIC = 23,
+    MAT_GLTF = 24,   // textured glTF PBR (tex[] = base colour, normal, metal-roughness, emissive)
+    MAT_LED = 25,    // indicator LEDs: uva.z = LED index, vertex colour = lit colour, p0 = lit mask, p1 = blink colour mode
 };
 
 // p0..p3 are material-specific (e.g. MAT_SCREEN: p0..p3 = uv rect in the display atlas; MAT_MIRROR: p0 = mirror index).
+// tex: renderer texture ids (AddTexture / CreateTexture) bound at t41..t44 for this draw (-1 = none).
 struct Material {
     float r = 1, g = 1, b = 1, a = 1;
     float rough = 0.6f, metal = 0, emissive = 0;
     int id = MAT_PLAIN;
     float p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+    int tex[4] = {-1, -1, -1, -1};
 };
 
 enum DrawFlags : uint32_t {
@@ -113,6 +117,10 @@ public:
     // Bound globally (all lit and shadow passes) at shader register t(37 + slot), slot 0..3, via SetUserTexture.
     int CreateTexture(int w, int h, const uint32_t* rgba, bool srgb, bool mips);
     void SetUserTexture(int slot, int tex) { if (slot >= 0 && slot < 4) userTexSlot_[slot] = tex; }
+    // Adopt a shader resource view (the renderer releases it at shutdown); returns its texture id (or -1 for null).
+    int AddTexture(ID3D11ShaderResourceView* srv) { if (!srv) return -1; userTex_.push_back(srv); return (int)userTex_.size() - 1; }
+    // DDS file -> texture id (-1 if missing / unsupported)
+    int LoadTexture(const std::string& ddsPath);
 
     void Begin(const FrameParams& fp);
     void Draw(int mesh, const M4& world, const Material& mat, uint32_t flags = 0);

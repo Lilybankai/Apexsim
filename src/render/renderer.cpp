@@ -580,6 +580,8 @@ int Renderer::CreateTexture(int w, int h, const uint32_t* rgba, bool srgb, bool 
     return (int)userTex_.size() - 1;
 }
 
+int Renderer::LoadTexture(const std::string& path) { return AddTexture(LoadDDS(dev_, path)); }
+
 void Renderer::Begin(const FrameParams& fp) { fp_ = fp; items_.clear(); pendingInst_.clear(); }
 
 void Renderer::Draw(int mesh, const M4& world, const Material& mat, uint32_t flags) {
@@ -905,9 +907,15 @@ void Renderer::DrawRecords(Pass& p, std::vector<Rec>& recs, int view) {
     }
     // 2) draws
     int lastMesh = -1, lastInst = -2, lastPhase = -1;
+    int lastTex[4] = {-2, -2, -2, -2};
     for (size_t k = 0; k < recTmp_.size(); k++) {
         const Rec& r = recs[recTmp_[k]];
         const Item& it = items_[r.item];
+        if (memcmp(lastTex, it.mat.tex, sizeof lastTex) != 0) {   // per-material textures (glTF): t41..t44
+            ID3D11ShaderResourceView* t[4];
+            for (int j = 0; j < 4; j++) { int id = it.mat.tex[j]; t[j] = (id >= 0 && id < (int)userTex_.size()) ? userTex_[id] : nullptr; lastTex[j] = id; }
+            ctx_->PSSetShaderResources(41, 4, t);
+        }
         int phase = (it.flags & DF_BLEND) ? 2 : ((it.flags & DF_ALPHA_TEST) ? 1 : 0);
         if (phase != lastPhase) {
             lastPhase = phase;
