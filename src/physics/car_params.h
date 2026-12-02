@@ -27,6 +27,14 @@ struct TyreParams {
     double tempGripLoss = 0.04;    // grip lost at/beyond the edge of the window (mild on purpose)
     double coldPressure = 1.40;    // bar, set cold (ambient); ~1.9 bar hot
     double optPressure = 1.90;     // bar hot target; +-0.3 bar costs ~1.5 %
+    // transient / shape refinements
+    double peakSlipLoadExp = 0.10; // peak slip angle ~ (Fz/Fz0)^exp (C_alpha grows less than linearly with load)
+    double relaxMinFrac = 0.40;    // relaxation length once sliding vs at small slip (follows C_alpha / k_y)
+    double relaxLoadExp = 0.5;     // relaxation length ~ (Fz/Fz0)^exp
+    double camberStiff = 0.07;     // camber thrust as equivalent slip: C_gamma / C_alpha (slicks: small)
+    double trailLoadExp = 0.5;     // pneumatic trail ~ contact patch length ~ (Fz/Fz0)^exp
+    double trailFadeExp = 2.0;     // trail ~ 1 - rho^exp: lower = the rim goes light earlier before the peak
+    double envelopeHalf = 0.07;    // m, half the contact patch length: the tyre envelope over bumps / ridges
 };
 
 struct AxleParams {
@@ -75,6 +83,7 @@ struct CarParams {
     double casterDeg = 7.0;
     double mechTrail = 0.040;     // m (from caster)
     double scrubRadius = 0.010;   // m
+    double hubLever = 0.065;      // m, kingpin offset at hub height: bump / kerb-edge impact forces act at the hub
     double kpiJacking = 0.020;    // m/rad: self-centering from KPI/caster with load
     double powerAssist = 0.65;    // fraction of rack torque removed by power steering
     double ackermann = 0.10;      // 0 = parallel, 1 = full Ackermann

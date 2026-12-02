@@ -88,6 +88,11 @@ private:
     std::vector<std::vector<int>> wallGrid_;
     double ProjectSeg(int i, double x, double z, double& t, double& u) const;
     double SurfaceH(int seg, double x, double z, int* surf, double* blend) const;
+public:
+    // Centreline height at fraction u along segment seg: a Catmull-Rom (cubic Hermite) curve through the
+    // points, so the road profile is C1 (no slope kink every 2 m: a polyline gave the tyres a tonal v / 2 m
+    // excitation as large as the real road texture). slope (optional): dh/ds along the segment.
+    double CentreH(int seg, double u, double* slope = nullptr) const;
 };
 
 // Built-in flat test circuit (~3.4 km): long straight, hairpin, esses, fast sweepers, skidpad area.

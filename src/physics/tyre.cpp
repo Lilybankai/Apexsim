@@ -27,7 +27,8 @@ double TyreModel::CurveOverRho(double r) const {
     return Curve(r) / r;
 }
 
-TyreOut TyreModel::Eval(double fz, double kappa, double tanAlpha, double camberDeg, double grip, double tempFactor) const {
+TyreOut TyreModel::Eval(double fz, double kappa, double tanAlpha, double camberDeg, double grip, double tempFactor,
+                        double leanRightDeg, double stiff) const {
     TyreOut o;
     if (fz <= 0) return o;
     // Load sensitivity (clamped so a very light or very heavy tyre stays sane).
@@ -39,20 +40,32 @@ TyreOut TyreModel::Eval(double fz, double kappa, double tanAlpha, double camberD
     mu *= grip * tempFactor;
     o.mu = mu;
 
-    double kn = kappa / p_.peakSlipRatio;
-    double an = tanAlpha / tanAp_;
+    // Peak slip angle: grows gently with load (cornering stiffness grows less than linearly with Fz, the
+    // friction limit roughly linearly) and with a softer carcass. Longitudinal peak follows the carcass only.
+    const double lf = Clamp(load, 0.3, 2.2);
+    const double st = Clamp(stiff, 0.8, 1.2);
+    const double tanAp = tanAp_ * std::pow(lf, p_.peakSlipLoadExp) / st;
+    const double kp = p_.peakSlipRatio / std::sqrt(st);
+
+    double kn = kappa / kp;
+    // camber thrust: an equivalent slip angle toward the lean (C_gamma / C_alpha), so it saturates with Fy
+    double an = (tanAlpha - p_.camberStiff * leanRightDeg * kDeg) / tanAp;
     double rho = std::sqrt(kn * kn + an * an);
     o.rho = rho;
     double fr = CurveOverRho(rho);
     double fxMax = mu * p_.muXScale * fz, fyMax = mu * fz;
     o.fx = fxMax * fr * kn;
     o.fy = -fyMax * fr * an;
-    // Camber thrust (small): leaning the tyre pushes toward the lean.
-    o.fy += 0.0; // folded into the camber window for now (GT3 slicks: small effect)
 
-    // Pneumatic trail: full at zero slip, gone at the peak, slightly negative beyond it.
-    double tp = p_.pneuTrail * Clamp(1.0 - rho * rho, -0.10, 1.0);
+    // Pneumatic trail: ~ contact patch length (~sqrt(Fz)); full at zero slip, gone at the peak, slightly
+    // negative beyond it.
+    double tp = p_.pneuTrail * Clamp(std::pow(lf, p_.trailLoadExp), 0.7, 1.3) * Clamp(1.0 - std::pow(rho, p_.trailFadeExp), -0.10, 1.0);
     o.trail = tp;
     o.mz = -o.fy * tp;
+
+    // Relaxation-length scale for the next step: follows the secant cornering stiffness f(rho)/rho
+    // relative to its small-slip value, floored at relaxMinFrac, times the load growth of C_alpha.
+    const double sec = fr / (C_ * B_);
+    o.relax = (p_.relaxMinFrac + (1 - p_.relaxMinFrac) * Clamp(sec, 0.0, 1.0)) * std::pow(Clamp(load, 0.5, 1.6), p_.relaxLoadExp) / st;
     return o;
 }

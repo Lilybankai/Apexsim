@@ -42,6 +42,25 @@ bool LoadTrack(const std::string& dir, Track& tr, std::string& err) {
         if (r.size() >= 11) { p.wallL = r[9]; p.wallR = r[10]; }
         tr.pts.push_back(p);
     }
+    // De-quantise the profile: track.csv stores heights to 1 mm and bank to 0.001 rad, i.e. random +-0.5 mm
+    // steps every 2 m point and 1.7 mm left-right steps across the axle wherever the bank ticks over. The
+    // tyres felt that rounding as a uniform, slightly tonal (speed / 2 m) "texture" everywhere, as large as
+    // the real surface: the old FFB road texture and camera shake were mostly this. A circular Gaussian
+    // (sigma 2 points = 4 m) removes it; trackgen already smoothed the profile over 12 m, so the geometry
+    // (crests, the Dipper, cambers) moves by well under a millimetre. x, z and widths are untouched (the
+    // racing-line geometry hash does not change).
+    {
+        const int n = (int)tr.pts.size(), R = 6;
+        double wk[2 * R + 1], ws = 0;
+        for (int k = -R; k <= R; k++) { wk[k + R] = std::exp(-0.5 * (k / 2.0) * (k / 2.0)); ws += wk[k + R]; }
+        std::vector<double> y(n), b(n);
+        for (int i = 0; i < n; i++) {
+            double sy = 0, sb = 0;
+            for (int k = -R; k <= R; k++) { const TrackPoint& q = tr.pts[((i + k) % n + n) % n]; sy += wk[k + R] * q.p.y; sb += wk[k + R] * q.bank; }
+            y[i] = sy / ws; b[i] = sb / ws;
+        }
+        for (int i = 0; i < n; i++) { tr.pts[i].p.y = y[i]; tr.pts[i].bank = b[i]; }
+    }
     std::vector<std::vector<double>> w;
     if (ReadCsv(dir + "walls.csv", 5, w))
         for (auto& r : w) tr.walls.push_back(Wall{r[0], r[1], r[2], r[3], r[4], r.size() > 5 ? r[5] : 0.0});

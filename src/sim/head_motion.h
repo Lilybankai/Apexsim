@@ -53,3 +53,78 @@ struct HeadMotion {
         d.z = lon.Step(f.z, dt);
     }
 };
+
+// Chassis vibration for the camera (replaces the old noise carrier). Physically driven: the input is the
+// acceleration the driver's seat receives from the chassis at 1 kHz (vertical specific force at the eye,
+// pitch and roll angular acceleration), band-passed 4-25 Hz, i.e. the part of the car's motion felt as
+// vibration rather than as load (that is head_motion above). The chassis is moved by the suspension and
+// tyre forces of all four wheels, so this is the road (surface map micro-bumps, joints, braking ripples),
+// kerb ridges and edges, bumps, wheel hop (~17 Hz unsprung resonance) and the gearshift shunt, exactly as
+// the body receives them: a fine buzz on smooth Conrod, busier on the old Mountain surface.
+// The head is a mass on the seat and neck: a damped resonator per axis (heave 6 Hz, pitch / roll 9 Hz,
+// zeta 0.35) turns the accelerations into head displacement (m) and nod / roll (deg) relative to the car.
+// The renderer scales them (Settings > Motion > Camera vibration; 1 = these physical amplitudes x the
+// visibility gain in main.cpp). 25 Hz is the top on purpose: the view is sampled at the display rate, and
+// anything faster would alias into a slow wobble.
+struct ChassisVib {
+    struct Biquad {   // RBJ, direct form I
+        double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+        void Set(bool high, double f, double fs) {
+            const double w = 2 * kPi * f / fs, cw = std::cos(w), al = std::sin(w) / (2 * 0.7071), a0 = 1 + al;
+            if (high) { b0 = (1 + cw) / 2; b1 = -(1 + cw); b2 = (1 + cw) / 2; } else { b0 = (1 - cw) / 2; b1 = 1 - cw; b2 = (1 - cw) / 2; }
+            b0 /= a0; b1 /= a0; b2 /= a0; a1 = -2 * cw / a0; a2 = (1 - al) / a0;
+        }
+        double Tick(double x) { double y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2; x2 = x1; x1 = x; y2 = y1; y1 = y; return y; }
+    };
+    struct Ch {   // band-pass (2nd-order HP 4 Hz, 2nd-order LP 25 Hz) -> resonator (fn, zeta)
+        Biquad hp, lp; double fn, zeta, x = 0, v = 0, aRms = 0; bool init = false;
+        double Step(double a, double dt) {
+            if (!init) { hp.Set(true, 4.0, 1.0 / dt); lp.Set(false, 25.0, 1.0 / dt); init = true; }
+            const double ab = lp.Tick(hp.Tick(a));
+            aRms += (ab * ab - aRms) * (dt / 0.2);
+            const double w = 2 * kPi * fn;
+            v += (-ab - w * w * x - 2 * zeta * w * v) * dt;   // semi-implicit: stable at 1 kHz for these fn
+            x += v * dt;
+            return x;
+        }
+    };
+    Ch cH{{}, {}, 6.0, 0.35}, cP{{}, {}, 9.0, 0.35}, cR{{}, {}, 9.0, 0.35};
+    // Structure-borne buzz: the tub is not rigid. The suspension pickups pass the high-frequency part of the
+    // wheel forces (15-45 Hz: texture, joints, ripples, kerb ridges, wheel hop) into the structure and the
+    // seat; a rigid-body chassis cannot carry that, so it is taken from the suspension forces directly
+    // (tick-averaged over the 4 kHz substeps). Heave = all four, pitch = front - rear, roll = left - right,
+    // as seat acceleration through an effective local mass (m/s^2), shown as displacement with a fixed
+    // 12 Hz scale (felt vibration ~ acceleration, so texture reads as clearly as a long bump).
+    static inline double kBuzzMass = 350.0;
+    struct BandHi { Biquad hp, lp, hp2; bool init = false; double rms = 0;
+        double Tick(double x, double dt) {
+            if (!init) { hp.Set(true, 15.0, 1.0 / dt); hp2.Set(true, 15.0, 1.0 / dt); lp.Set(false, 45.0, 1.0 / dt); init = true; }
+            double y = lp.Tick(hp2.Tick(hp.Tick(x))); rms += (y * y - rms) * (dt / 0.2); return y;
+        }
+    };
+    BandHi zH, zP, zR;
+    double buzzH = 0, buzzP = 0, buzzR = 0;   // m, deg, deg (at the 12 Hz display scale)
+    void StepWheels(const double fs[4], double dt, bool paused) {
+        if (paused) return;
+        const double w0 = 2 * kPi * 12.0, k = 1.0 / (kBuzzMass * w0 * w0);
+        buzzH = k * zH.Tick(fs[0] + fs[1] + fs[2] + fs[3], dt);
+        buzzP = k * zP.Tick((fs[0] + fs[1]) - (fs[2] + fs[3]), dt) / 1.4 / kDeg;   // over ~half the wheelbase
+        buzzR = k * zR.Tick((fs[0] + fs[2]) - (fs[1] + fs[3]), dt) / 0.85 / kDeg;  // over ~half the track
+    }
+    V3 prevV, prevW; bool have = false;
+    double pitch = 0, roll = 0, heave = 0;   // head nod (deg, + = nose down), roll (deg), heave (m) vs the car
+    void Reset() { cH = Ch{{}, {}, 6.0, 0.35}; cP = Ch{{}, {}, 9.0, 0.35}; cR = Ch{{}, {}, 9.0, 0.35}; have = false; pitch = roll = heave = 0;
+                   zH = BandHi{}; zP = BandHi{}; zR = BandHi{}; buzzH = buzzP = buzzR = 0; }
+    // vel / angVel: world (CoG); rot: body -> world; eye: eye point relative to the CoG (body frame)
+    void Step(const V3& vel, const V3& angVel, const Quat& rot, const V3& eye, double dt, bool paused) {
+        if (paused) { have = false; return; }
+        const V3 vEye = vel + Cross(angVel, rot.Rot(eye)), wb = rot.InvRot(angVel);
+        if (!have) { prevV = vEye; prevW = wb; have = true; return; }
+        const V3 a = rot.InvRot((vEye - prevV) / dt), al = (wb - prevW) / dt;
+        prevV = vEye; prevW = wb;
+        const double lim = 60;   // clamp: a reset / wall hit must not fling the view (m/s^2, rad/s^2 x 10)
+        heave = cH.Step(Clamp(a.y, -lim, lim), dt);
+        pitch = cP.Step(Clamp(al.x, -lim * 10, lim * 10), dt) / kDeg;
+        roll = cR.Step(Clamp(al.z, -lim * 10, lim * 10), dt) / kDeg;
+    }
+};

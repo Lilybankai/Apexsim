@@ -13,6 +13,10 @@ static void BindTyre(Ini& ini, const std::string& s, TyreParams& t, bool load) {
     ini.Bind(s, "inertia", t.inertia, load); ini.Bind(s, "optTemp", t.optTemp, load);
     ini.Bind(s, "tempWindow", t.tempWindow, load); ini.Bind(s, "tempGripLoss", t.tempGripLoss, load);
     ini.Bind(s, "coldPressure", t.coldPressure, load); ini.Bind(s, "optPressure", t.optPressure, load);
+    ini.Bind(s, "peakSlipLoadExp", t.peakSlipLoadExp, load); ini.Bind(s, "relaxMinFrac", t.relaxMinFrac, load);
+    ini.Bind(s, "relaxLoadExp", t.relaxLoadExp, load); ini.Bind(s, "camberStiff", t.camberStiff, load);
+    ini.Bind(s, "envelopeHalf", t.envelopeHalf, load);
+    ini.Bind(s, "trailLoadExp", t.trailLoadExp, load); ini.Bind(s, "trailFadeExp", t.trailFadeExp, load);
 }
 static void BindAxle(Ini& ini, const std::string& s, AxleParams& a, bool load) {
     ini.Bind(s, "track", a.track, load); ini.Bind(s, "unsprungMass", a.unsprungMass, load);
@@ -38,7 +42,7 @@ static void BindAll(Ini& ini, CarParams& c, bool load) {
     s = "steering";
     ini.Bind(s, "ratio", c.steerRatio, load); ini.Bind(s, "rotation", c.wheelRotation, load);
     ini.Bind(s, "casterDeg", c.casterDeg, load); ini.Bind(s, "mechTrail", c.mechTrail, load);
-    ini.Bind(s, "scrubRadius", c.scrubRadius, load); ini.Bind(s, "kpiJacking", c.kpiJacking, load);
+    ini.Bind(s, "scrubRadius", c.scrubRadius, load); ini.Bind(s, "hubLever", c.hubLever, load); ini.Bind(s, "kpiJacking", c.kpiJacking, load);
     ini.Bind(s, "powerAssist", c.powerAssist, load); ini.Bind(s, "ackermann", c.ackermann, load);
     s = "engine";
     ini.Bind(s, "idleRpm", c.idleRpm, load); ini.Bind(s, "limiterRpm", c.limiterRpm, load); ini.Bind(s, "shiftRpm", c.shiftRpm, load);

@@ -26,6 +26,18 @@ inline void AudioFrameFromCar(const Car& c, double pedal, AudioFrame& f, double 
         f.bumpPeak[i] = (float)std::fmax(std::fabs(w.travelVel), f.bumpPeak[i] * decay);
         f.roadRough[i] = (float)w.roadRough; f.seamHits[i] = w.seamHits; f.seamDepth[i] = (float)w.seamDepth;
     }
+    // body rumble: what the suspension pickups pass into the tub above 15 Hz (texture, joints, ripples, kerb
+    // ridges, wheel hop), as an acceleration of the car; two one-pole high-passes, ~50 ms energy
+    {
+        double fs = 0; for (int i = 0; i < 4; i++) fs += c.w[i].fsAvg;
+        const double a = 1.0 / (1.0 + 2 * kPi * 15.0 * dt);
+        double h1 = a * (f.vibHp1 + fs - f.vibPrev); f.vibPrev = (float)fs;
+        double h2 = a * (f.vibHp2 + h1 - f.vibHp1); f.vibHp1 = (float)h1; f.vibHp2 = (float)h2;
+        double x = h2 / p.mass;
+        f.vibE = (float)(f.vibE + (x * x - f.vibE) * (dt / 0.05));
+        f.bodyVib = (float)std::sqrt(std::fmax(0.0, (double)f.vibE));
+        if (!std::isfinite(f.bodyVib)) { f.vibHp1 = f.vibHp2 = f.vibE = f.bodyVib = 0; }
+    }
     f.propRpm = (float)(0.5 * (c.w[RL].omega + c.w[RR].omega) * p.finalDrive * 60.0 / (2 * kPi));
     f.impacts = t.wallHits; f.impactSpeed = (float)t.lastImpact; f.wallContact = t.wallContact;
     f.idleRpm = (float)p.idleRpm; f.limiterRpm = (float)p.limiterRpm;

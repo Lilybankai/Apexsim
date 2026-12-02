@@ -39,7 +39,8 @@ void Car::Reset(const V3& p, double yaw) {
     GroundHit g = track_ ? track_->Query(p.x, p.z) : GroundHit{};
     pos = V3{p.x, g.h + p_.cogHeight - 0.011, p.z};
     vel = angVel = V3{};
-    for (auto& wh : w) { wh.travel = wh.travelVel = wh.vUp = 0; wh.omega = wh.spin = wh.deflX = wh.deflY = 0; wh.absMul = 1; wh.hint = -1; }
+    for (auto& wh : w) { wh.travel = wh.travelVel = wh.vUp = 0; wh.omega = wh.spin = wh.deflX = wh.deflY = 0; wh.absMul = 1; wh.hint = -1;
+                         wh.relax = 1; wh.sigX = wh.sigY = 0; wh.slopeX = wh.fxBump = wh.stopF = 0; }
     engineOmega = p_.idleRpm * 2 * kPi / 60;
     gear = 1; pendingGear_ = 1; shiftTimer_ = 0; clutchRamp_ = 1; tcCut_ = 0; boost_ = 0; brakeP_ = 0;
     havePrev_ = false;
@@ -111,6 +112,10 @@ void Car::Thermal(double dt) {
         double x = (0.4 * wh.tempSurf + 0.6 * wh.tempCore - tp.optTemp) / tp.tempWindow;
         double dp = (wh.pressure - tp.optPressure) / 0.3;
         wh.gripT = 1 - tp.tempGripLoss * std::min(1.0, x * x) - 0.015 * std::min(1.5, dp * dp);
+        // carcass stiffness: inflation pressure stiffens it, a hot (softer) tread compound softens it a
+        // little. Mild on purpose: cold, under-inflated tyres feel a touch vaguer (more slip to the peak,
+        // longer relaxation), hot ones settle near nominal.
+        wh.stiff = Clamp(1 + 0.35 * (wh.pressure - tp.optPressure) / tp.optPressure - 0.0015 * (wh.tempSurf - tp.optTemp), 0.88, 1.08);
     }
 }
 
@@ -123,7 +128,9 @@ void Car::Step(const CarInput& in, double dt) {
     Shifts(in);
     const int n = 4;
     double stq = 0, rk = 0;
+    for (auto& wh : w) { wh.penAcc = 0; wh.fzAcc = 0; wh.fsAcc = 0; }
     for (int i = 0; i < n; i++) { Substep(in, dt / n); stq += tel.steerTorqueNm; rk += tel.rackMoment; }
+    for (auto& wh : w) { wh.penAvg = wh.penAcc / n; wh.fzAvg = wh.fzAcc / n; wh.fsAvg = wh.fsAcc / n; }
     // box-average the substeps: the FFB loop samples once per tick, so 4 kHz road texture must not alias
     tel.steerTorqueNm = stq / n; tel.rackMoment = rk / n;
     Thermal(dt);
@@ -214,6 +221,27 @@ void Car::Substep(const CarInput& in, double h) {
             wh.roadType = RS_ASPHALT; wh.roadRough = g.surface == SURF_ASPHALT ? 1.0 : 0.0; wh.onSeam = false;
         }
         wh.gripMul = gripMul;
+        // Tyre envelope: the contact patch is ~2 x envelopeHalf long, so it rides the road averaged over that
+        // length, and where the road is not parallel to the smooth track surface under it (micro-bumps,
+        // joints, braking ripples, kerb ridges, a kerb edge met at an angle) the contact force tilts with
+        // it: a longitudinal force at the hub (hitting a ridge pushes the wheel back, rolling off it
+        // pushes it on). That is the jolt felt through the chassis and, via the kingpin offset, the rim.
+        wh.slopeX = 0;
+        if (track_ && g.seg >= 0) {
+            V3 hd = rot.Rot({std::sin(wh.steer), 0, std::cos(wh.steer)}); hd.y = 0; hd = Norm(hd);
+            const double ea = tp.envelopeHalf;
+            auto H = [&](double x, double z) {
+                GroundHit q = track_->Query(x, z, g.seg);
+                double hh = q.h;
+                if (q.surface == SURF_ASPHALT && !track_->surf.Empty()) hh += track_->surf.Bump(q.s, q.t, x, z);
+                else { const SurfaceProps& qp = GetSurface(q.surface); hh += qp.bumpAmp * RoadNoise(x, z, qp.bumpScale); }
+                return hh;
+            };
+            double hF = H(c.x + hd.x * ea, c.z + hd.z * ea), hB = H(c.x - hd.x * ea, c.z - hd.z * ea);
+            double macro = -(g.n.x * hd.x + g.n.z * hd.z) / std::max(0.2, g.n.y);
+            wh.slopeX = Clamp((hF - hB) / (2 * ea) - macro, -0.4, 0.4);
+            gh = 0.5 * gh + 0.25 * (hF + hB);
+        }
         double d = (c.y - gh) * g.n.y;                       // centre height above ground along n
         double pen = tp.radius - d;
         wh.pen = pen;
@@ -230,7 +258,7 @@ void Car::Substep(const CarInput& in, double h) {
         int mate = i ^ 1; // other wheel on the axle
         double arb = a.arbRate * (z - w[mate].travel);
         double fs = spring + damp + stop + arb;
-        wh.suspForce = fs;
+        wh.suspForce = fs; wh.stopF = stop; wh.fsAcc += fs;
         wh.travelVel = zv;
 
         // tyre vertical
@@ -241,6 +269,7 @@ void Car::Substep(const CarInput& in, double h) {
         // carcass stiffness follows inflation pressure (cold tyres are a touch softer)
         if (pen > 0) fz = std::max(0.0, tp.vertK * (0.75 + 0.25 * wh.pressure / tp.optPressure) * pen + tp.vertC * penRate);
         wh.fz = fz;
+        wh.penAcc += std::max(0.0, pen); wh.fzAcc += fz;
 
         // tyre frame on the ground plane
         V3 head = rot.Rot({std::sin(wh.steer), 0, std::cos(wh.steer)});
@@ -254,11 +283,17 @@ void Car::Substep(const CarInput& in, double h) {
         // relaxed slip (deflection states). Semi-implicit = unconditionally stable.
         double sx = wh.omega * Re - vx;
         double vref = std::max(std::fabs(vx), 0.3);
-        wh.deflX = (wh.deflX + h * sx) / (1 + h * vref / tp.relaxLong);
-        wh.deflY = (wh.deflY + h * vy) / (1 + h * vref / tp.relaxLat);
+        // relaxation lengths follow the tyre state (load, slip, carcass): see tyre.h. The deflection states
+        // are rescaled when the length changes so the slip they represent stays continuous.
+        const double rs = Clamp(wh.relax, 0.2, 1.6);
+        const double sigX = tp.relaxLong * rs, sigY = tp.relaxLat * rs;
+        if (wh.sigX > 0) { wh.deflX *= sigX / wh.sigX; wh.deflY *= sigY / wh.sigY; }
+        wh.sigX = sigX; wh.sigY = sigY;
+        wh.deflX = (wh.deflX + h * sx) / (1 + h * vref / sigX);
+        wh.deflY = (wh.deflY + h * vy) / (1 + h * vref / sigY);
         if (!wh.contact) { wh.deflX *= 0.9; wh.deflY *= 0.9; }
-        double kappa = Clamp(wh.deflX / tp.relaxLong, -1.5, 1.5);
-        double tanA = Clamp(wh.deflY / tp.relaxLat, -3.0, 3.0);
+        double kappa = Clamp(wh.deflX / sigX, -1.5, 1.5);
+        double tanA = Clamp(wh.deflY / sigY, -3.0, 3.0);
         wh.kappa = kappa; wh.alphaDeg = std::atan(tanA) / kDeg;
 
         // camber to the ground
@@ -268,7 +303,8 @@ void Car::Substep(const CarInput& in, double h) {
         V3 og = Norm(ow - g.n * Dot(g.n, ow));
         wh.camberG = std::asin(Clamp(Dot(uw, og), -1.0, 1.0)) / kDeg;
 
-        TyreOut to = tm.Eval(fz, kappa, tanA, wh.camberG, gripMul, wh.gripT);
+        TyreOut to = tm.Eval(fz, kappa, tanA, wh.camberG, gripMul, wh.gripT, wh.camberG * wh.side, wh.stiff);
+        if (fz > 0) wh.relax = to.relax;
         double fx = to.fx, fy = to.fy;
         // low-speed damping so the car sits still without buzzing
         double lowW = 1 - Smoothstep(0.5, 3.0, std::fabs(vx));
@@ -287,7 +323,8 @@ void Car::Substep(const CarInput& in, double h) {
         wh.roadTq = -fx * Re;
 
         // forces into body / wheel DOF
-        V3 ftyre = fg * fx + rg * fy + g.n * fz;
+        wh.fxBump = wh.contact ? -fz * wh.slopeX : 0.0;     // envelope: contact force tilted by the local slope
+        V3 ftyre = fg * (fx + wh.fxBump) + rg * fy + g.n * fz;
         double alongUp = Dot(ftyre, up);
         V3 rcPoint = pos + rot.Rot({wh.hp.x, a.rollCentre - p_.cogHeight, wh.hp.z});
         addForceAt(ftyre - up * alongUp, rcPoint);
@@ -295,7 +332,7 @@ void Car::Substep(const CarInput& in, double h) {
         // force into a vertical force between body and wheel, so the springs (and the pitch mode) see
         // less of the load transfer; the tyres still get all of it. Braking: front pushed up, rear pulled
         // down; driving: rear pushed up.
-        double fAnti = a.antiTan * (wh.front ? -fx : fx);
+        double fAnti = a.antiTan * (wh.front ? -fx : fx);   // (the hub impact force acts at the hub, not through the links)
         addForceAt(up * (fs + fAnti), hpW);
         T += g.n * to.mz;
         // unsprung vertical dynamics (absolute velocity along body up)
@@ -306,7 +343,7 @@ void Car::Substep(const CarInput& in, double h) {
 
         // steering rack moment (front only): pneumatic + mechanical trail, scrub, KPI/caster jacking
         if (wh.front) {
-            rackM += to.mz - fy * p_.mechTrail - wh.side * p_.scrubRadius * fx - p_.kpiJacking * fz * wh.steer;
+            rackM += to.mz - fy * p_.mechTrail - wh.side * p_.scrubRadius * fx - wh.side * p_.hubLever * wh.fxBump - p_.kpiJacking * fz * wh.steer;
         }
 
         // brakes + ABS
@@ -319,7 +356,9 @@ void Car::Substep(const CarInput& in, double h) {
         // held. Holding matters: a controller that chases every load change while the car pitches feeds
         // the pitch mode (deceleration swung 2.0-2.6 g at 3 Hz); old bang-bang dump/re-apply cycles
         // swung 1.6-2.5 g.
-        if (p_.absLevel > 0 && pedal > 0.05 && vFwd > 3) {
+        // (active down to 1.5 m/s like a motorsport ABS; cutting out at 3 m/s locked the wheels for the last
+        // metres of every stop: a lurch and a squeal right at the end)
+        if (p_.absLevel > 0 && pedal > 0.05 && vFwd > 1.5) {
             double e = (-kappa - absK) / absK, de = (-kappa - wh.absPrevSlip) / (h * absK);
             double x = 0.05 * de + (e > 0.10 ? e - 0.10 : (e < -0.30 ? e + 0.30 : 0.0));
             double rate = -40.0 * x;

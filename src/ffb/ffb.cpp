@@ -20,24 +20,46 @@ double Ffb::Tick(const FfbSettings& s, const Car& car, double steerDeg, double s
     double b = Clamp(s.centerBoost, 0.0, 0.5);
     base = base * (1 - b) + b * std::tanh(base / 0.12);
 
-    // ---- effects (sign-agnostic vibrations) ----
-    double kerb = 0, slip = 0, absFx = 0, eng = 0, lock = 0, spin = 0;
+    // ---- effect layers (all in normalised units before gain; + = turns the wheel right) ----
+    auto sstep = [](double e0, double e1, double x) { double t = Clamp((x - e0) / (e1 - e0), 0.0, 1.0); return t * t * (3 - 2 * t); };
+    double kerb = 0, slip = 0, absFx = 0, eng = 0, lock = 0, spin = 0, tex = 0, gearFx = 0, impFx = 0;
+    const bool onKerb = car.w[FL].surface == SURF_KERB || car.w[FR].surface == SURF_KERB;
     {
-        bool onKerb = car.w[FL].surface == SURF_KERB || car.w[FR].surface == SURF_KERB;
-        // the physics torque already carries the kerb ridges; this optional layer reinforces the same
-        // rhythm (speed / ridge pitch, a sine, not a square buzz) for bases that soften high frequencies
-        double f = Clamp(speed / kKerbRidgePitch, 8.0, 120.0);
+        // Road texture: the front tyres' vertical deflection (box-averaged over the 4 kHz substeps), high-
+        // passed at 5 Hz (load transfer and crests are not texture). A bump under the left front pushes that
+        // wheel back at the hub and pulls the rim left, so the left-right difference sets the sign; a bit
+        // of the sum adds a short bipolar knock for joints both tyres cross together. 0.18 per mm (MyFFB's
+        // LMU road scale was 0.12, but LMU's deflection also carried its own fine texture). Low-passed at
+        // 150 Hz (a wheelbase renders little above that), faded in from walking pace, soft-clipped at +-0.2
+        // (a kerb strike saturates).
+        const double pL = car.w[FL].penAvg, pR = car.w[FR].penAvg;
+        if (!haveTex_) { lastPL_ = pL; lastPR_ = pR; haveTex_ = true; }
+        const double rc = 1.0 / (2 * kPi * 5.0), ah = rc / (rc + dt);
+        hpL_ = ah * (hpL_ + pL - lastPL_); hpR_ = ah * (hpR_ + pR - lastPR_);
+        lastPL_ = pL; lastPR_ = pR;
+        const double diffMm = (hpL_ - hpR_) * 1000, sumMm = 0.5 * (hpL_ + hpR_) * 1000;
+        double raw = -0.18 * (diffMm + 0.3 * sumMm) * sstep(1.0, 8.0, speed);
+        const double al = dt / (1.0 / (2 * kPi * 150.0) + dt);
+        lpTex_ += al * (raw - lpTex_);
+        raw = 0.2 * std::tanh(lpTex_ / 0.2);
+        tex = s.roadTexture * raw;
+        // kerb rumble: the ridges are already in the texture; on a kerb this layer adds to it and keeps the
+        // ridge rhythm (speed / ridge pitch, a sine, not a square buzz) for bases that soften highs
+        double f = Clamp(speed / kKerbRidgePitch, 8.0, 160.0);
         phKerb_ = std::fmod(phKerb_ + 2 * kPi * f * dt, 2 * kPi);
-        if (onKerb && speed > 2) kerb = s.kerbs * 0.03 * Clamp(speed / 20, 0.0, 1.0) * std::sin(phKerb_);
-        // front scrub: grows as fronts approach and pass the peak
-        double rho = 0.5 * (car.w[FL].rho + car.w[FR].rho);
-        double amt = speed > 3 ? Clamp((rho - 0.85) / 0.6, 0.0, 1.0) : 0.0;
+        if (onKerb && speed > 2) kerb = s.kerbs * (0.3 * raw + 0.02 * Clamp(speed / 20, 0.0, 1.0) * std::sin(phKerb_));
+        // front scrub: grows as the fronts approach and pass the peak, with their sliding speed
+        double rho = 0.5 * (car.w[FL].rho + car.w[FR].rho), ssF = 0.5 * (car.w[FL].slipSpeed + car.w[FR].slipSpeed);
+        double amt = speed > 3 ? sstep(0.85, 1.35, rho) * (0.5 + 0.5 * sstep(0.5, 4.0, ssF)) : 0.0;
         phSlip_ = std::fmod(phSlip_ + 2 * kPi * (28 + speed * 0.3) * dt, 2 * kPi);
         slip = s.slips * 0.035 * amt * std::sin(phSlip_);
+        // ABS: the modulator's ~16 Hz pressure pulses, a soft square (fundamental + 3rd harmonic)
         phAbs_ = std::fmod(phAbs_ + 2 * kPi * 16 * dt, 2 * kPi);
-        if (t.absActive) absFx = s.abs * 0.05 * (std::sin(phAbs_) > 0 ? 1 : -1);
-        phEng_ = std::fmod(phEng_ + 2 * kPi * Clamp(t.rpm / 60.0 * 1.5, 20.0, 180.0) * dt, 2 * kPi);
-        eng = s.engine * 0.008 * std::sin(phEng_) * (0.4 + 0.6 * t.throttle);
+        if (t.absActive) absFx = s.abs * 0.05 * (std::sin(phAbs_) + 0.3 * std::sin(3 * phAbs_));
+        // engine: rpm-synchronous (1.5 order of the I6), fades out above ~160 Hz where a wheelbase only hums
+        double fe = t.rpm / 60.0 * 1.5;
+        phEng_ = std::fmod(phEng_ + 2 * kPi * Clamp(fe, 20.0, 200.0) * dt, 2 * kPi);
+        eng = s.engine * 0.012 * std::sin(phEng_) * (0.4 + 0.6 * t.throttle) * (1 - sstep(140.0, 200.0, fe));
         // lock-up (fronts, ABS off or overwhelmed) and wheelspin (rears)
         double lk = std::max(-car.w[FL].kappa, -car.w[FR].kappa);
         phLock_ = std::fmod(phLock_ + 2 * kPi * 22 * dt, 2 * kPi);
@@ -45,9 +67,28 @@ double Ffb::Tick(const FfbSettings& s, const Car& car, double steerDeg, double s
         double sp = std::max(car.w[RL].kappa, car.w[RR].kappa);
         phSpin_ = std::fmod(phSpin_ + 2 * kPi * 32 * dt, 2 * kPi);
         if (speed > 2 && sp > 0.2) spin = s.wheelspin * 0.04 * Clamp((sp - 0.2) / 0.4, 0.0, 1.0) * std::sin(phSpin_);
+        // gearshift: a short damped knock (~28 Hz, 30 ms decay) when a shift completes; upshifts a bit harder
+        if (lastGearCh_ < 0) lastGearCh_ = t.gearChanges;
+        if (t.gearChanges != lastGearCh_) { lastGearCh_ = t.gearChanges; gearT_ = 0; gearAmp_ = 0.07 * (t.shiftingUp ? 1.0 : 0.75); }
+        if (gearT_ < 0.15) { gearFx = s.gearShift * gearAmp_ * std::exp(-gearT_ / 0.03) * std::sin(2 * kPi * 28 * gearT_); gearT_ += dt; }
+        // impacts: a wall hit (by its normal speed) or a front bump-stop strike (by how hard it lands)
+        if (lastWall_ < 0) lastWall_ = t.wallHits;
+        if (t.wallHits != lastWall_) { lastWall_ = t.wallHits; impT_ = 0; impAmp_ = 0.25 * Clamp(t.lastImpact / 8.0, 0.15, 1.0); impF_ = 16; }
+        for (int k = 0; k < 2; k++) {
+            const Wheel& w = car.w[k];
+            if (w.stopF > 2500 && stopPrev_[k] <= 2500 && w.travelVel > 0.3) {
+                double a2 = 0.12 * Clamp(w.travelVel / 1.5, 0.0, 1.0);
+                if (a2 > impAmp_ * std::exp(-impT_ / 0.05)) { impT_ = 0; impAmp_ = a2; impF_ = 24; }
+            }
+            stopPrev_[k] = w.stopF;
+        }
+        if (impT_ < 0.25) { impFx = s.impacts * impAmp_ * std::exp(-impT_ / 0.05) * std::sin(2 * kPi * impF_ * impT_); impT_ += dt; }
     }
+    // the layers together are capped (a pile-up of effects never outweighs the steering itself)
+    double fx = tex + kerb + slip + absFx + eng + lock + spin + gearFx + impFx;
+    fx = 0.6 * std::tanh(fx / 0.6);
 
-    double total = s.gain * (base + kerb + slip + absFx + eng + lock + spin);
+    double total = s.gain * (base + fx);
 
     // ---- gating ----
     bool active = s.enabled && running;
@@ -94,6 +135,7 @@ double Ffb::Tick(const FfbSettings& s, const Car& car, double steerDeg, double s
     if (statT_ >= 1.0) { st_.clipPct = 100.0 * clipCount_ / std::max(1, tickCount_); clipCount_ = tickCount_ = 0; statT_ = 0; }
     st_.out = out_; st_.base = base; st_.damper = damp; st_.steerNm = nm;
     st_.road = hp; st_.kerb = kerb; st_.slip = slip; st_.absFx = absFx; st_.active = active;
+    st_.tex = tex; st_.gear = gearFx; st_.impact = impFx; st_.engine = eng; st_.lock = lock + spin; st_.effects = fx;
     lastSteer_ = steerDeg;
     return s.enabled || pulseTicks_ > 0 || calibTicks_ > 0 ? out_ : 0.0;
 }

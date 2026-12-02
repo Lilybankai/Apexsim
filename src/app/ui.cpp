@@ -228,9 +228,12 @@ void UiDrawPanels(UiContext& c, const SimStatus& st) {
             ImGui::ProgressBar((float)(0.5 + 0.5 * st.ffb.out), ImVec2(-1, 10), "");
             ch |= SliderD("Gain", f.gain, 0, 1.5);
             ch |= SliderD("Torque reference (Nm = 100%)", f.refNm, 5, 80, "%.1f");
-            ch |= SliderD("Road", f.road, 0, 3); ch |= SliderD("Kerbs", f.kerbs, 0, 2); ch |= SliderD("Tyre slip", f.slips, 0, 3);
+            ch |= SliderD("Road (physics torque detail)", f.road, 0, 3); ch |= SliderD("Road texture", f.roadTexture, 0, 3); ch |= SliderD("Kerbs", f.kerbs, 0, 2);
+            ch |= SliderD("Tyre slip", f.slips, 0, 3);
             ch |= SliderD("ABS", f.abs, 0, 2); ch |= SliderD("Lock-ups", f.lockups, 0, 2); ch |= SliderD("Wheelspin", f.wheelspin, 0, 2);
-            ch |= SliderD("Engine", f.engine, 0, 2); ch |= SliderD("Centre boost", f.centerBoost, 0, 0.3);
+            ch |= SliderD("Engine", f.engine, 0, 2); ch |= SliderD("Gearshift", f.gearShift, 0, 2); ch |= SliderD("Impacts", f.impacts, 0, 2);
+            ImGui::Text("layers: texture %+.3f kerb %+.3f slip %+.3f abs %+.3f gear %+.3f impact %+.3f eng %+.3f", st.ffb.tex, st.ffb.kerb, st.ffb.slip, st.ffb.absFx, st.ffb.gear, st.ffb.impact, st.ffb.engine);
+            ch |= SliderD("Centre boost", f.centerBoost, 0, 0.3);
             ch |= SliderD("Damper gain", f.damperGain, 0, 0.5); ch |= SliderD("Minimum damper", f.minimumDamper, 0, 1); ch |= SliderD("Dynamic damping", f.dynamicDamping, 0, 1);
             ch |= SliderD("Low-speed damping", f.lowSpeedDamping, 0, 1.5); ch |= SliderD("High-speed damping", f.hsDamping, 0, 1);
             ch |= SliderD("Soft lock", f.softLock, 0, 1.5); ch |= SliderD("Output limit", f.masterLimit, 0.1, 1);
@@ -259,7 +262,8 @@ void UiDrawPanels(UiContext& c, const SimStatus& st) {
             ch |= SliderD("  lateral", d.headLat, 0, 2.5, "%.2f");
             ch |= SliderD("  longitudinal", d.headLon, 0, 2.5, "%.2f"); ch |= SliderD("  vertical", d.headVert, 0, 2.5, "%.2f");
             ch |= SliderD("Body roll / pitch visibility", d.bodyMotion, 0, 5, "%.2f");
-            ch |= SliderD("Camera vibration (road, kerbs, engine)", d.camShake, 0, 2, "%.2f");
+            ch |= SliderD("Camera vibration (road, kerbs, bumps)", d.camShake, 0, 2, "%.2f");
+            ch |= SliderD("View pitch (deg, - = chin down)", d.viewPitch, -15, 10, "%+.1f"); ch |= SliderD("Look to apex", d.apexLook, 0, 1, "%.2f");
             ch |= SliderD("Exposure", d.exposure, 0.3, 2.5, "%.2f");
             ch |= ImGui::Checkbox("V-sync", &d.vsync);
             ImGui::TextDisabled("F11 toggles fullscreen.");

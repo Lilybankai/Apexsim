@@ -438,6 +438,7 @@ private:
         bool active = false;
     } ty[4];
     // ---- ambient ----
+    Param rumble; SVF rumBP1, rumBP2, rumLP1, rumLP2; float ngRum1 = 1, ngRum2 = 1;
     Param road, wind, kerbL, kerbR, kerbF, rough, grav, whine1, whine2, wf1, wf2, shaftF, absLvl, scrape;
     SVF roadL, roadR, kerbLP, roughLP, gravRum, gravBP1, gravBP2, knL1, knL2, knR1, knR2;
     SVF absBP, impT1, impT2, impCr, scrBP, clk1, clk2;
@@ -563,6 +564,7 @@ AudioSynth::AudioSynth(int r) : rate(r) {
     popThump.Set(115, 2.5f, fs); turboLP.Set(6500, fs);
     bovHi.Set(2300, 1.5f, fs); bovLo.Set(520, 2.5f, fs);
     kerbLP.Set(260, 0.7f, fs); roughLP.Set(170, 0.7f, fs); gravRum.Set(220, 0.7f, fs);
+    rumBP1.Set(55, 0.6f, fs); rumBP2.Set(55, 0.6f, fs); rumLP1.Set(110, 0.7f, fs); rumLP2.Set(110, 0.7f, fs); ngRum1 = NG(55 / 0.6f * 1.57f); ngRum2 = ngRum1;
     gravBP1.Set(900, 1.2f, fs); gravBP2.Set(1150, 4, fs);
     knL1.Set(72, 4, fs); knL2.Set(230, 3, fs); knR1.Set(72, 4, fs); knR2.Set(230, 3, fs);
     absBP.Set(950, 5, fs); impT1.Set(48, 5, fs); impT2.Set(96, 4, fs); impCr.Set(1500, 0.8f, fs);
@@ -728,28 +730,39 @@ void AudioSynth::Control(const AudioFrame& f) {
         const float kl = SStep(0.12f, 0.45f, -kp);                                  // lock-up
         const float ks = SStep(0.10f, 0.35f, kp) * (1 - SStep(20, 45, spd));          // wheelspin chirp
         const float ssN = SStep(0, 5, ss);
-        float scrub = 0.032f * SStep(0.60f, 1.00f, rho) * (0.6f + 0.4f * ssN);
+        // Squeal energy comes from the rubber sliding on the road: it needs sliding speed and fades with it
+        // (a skid to a stop dies away; it does not change pitch). Scrub likewise, more gently.
+        const float sqE = SStep(0.5f, 5.0f, ss), scE = SStep(0.1f, 1.5f, ss);
+        float scrub = 0.032f * SStep(0.60f, 1.00f, rho) * (0.6f + 0.4f * ssN) * scE;
         float sq = 0.080f * SStep(0.85f, 1.35f, rho) * (0.55f + 0.45f * ssN) * (1 + 0.3f * SStep(1.3f, 2.5f, rho));
         sq = std::fmax(sq, 0.10f * kl * (0.5f + 0.5f * ssN));
         sq = std::fmax(sq, 0.08f * ks);
+        sq *= sqE;
         const float g = gate * lf * (front ? 1.f : 0.88f);
         t.hiss.Go(0, c20);   // broadband hiss layer retired (kept as a zero param so state stays simple)
         t.scrub.Go(scrub * g * t.tw, c20);
         t.squeal.Go(sq * g * t.tw, c20);
         // off tarmac: no squeal, a low sliding rumble instead
         t.off.Go(g * (1 - t.tw) * (0.03f + 0.07f * SStep(0.3f, 1.2f, rho)) * SStep(0.5f, 15, std::fmax(spd, ss)), c20);
-        // squeal pitch: rear lower; rises a little with slip speed and load; lock-up / spin = higher
+        // Squeal pitch is set by the tyre and the road (the tread blocks' stick-slip resonance), only a little
+        // by how fast it slides: rear lower, a few % higher on a locked or spinning wheel. It is held, not
+        // slid: below ~4 m/s of sliding the pitch freezes while the level fades out with the sliding speed,
+        // and a squeal that starts from silence starts at its pitch (no glide in). The old voice rose 12 %
+        // with slip speed and 35 % with lock-up, so a skid to a stop (ABS hands over to a lock in the last
+        // metres, the slip speed falls to zero) swept it up and down like a toy.
         t.lfo = Wrap(t.lfo + 6.3f * dtB);
         t.jit += (t.r.N() - t.jit) * 0.12f;
         t.am += (t.r.N() - t.am) * 0.01f;    // slow (~2 Hz) level wander instead of granular AM
-        float f0 = (front ? 950.f : 800.f) * (1 + 0.12f * SStep(1, 8, ss)) * (1 + 0.05f * (lf - 1)) * (1 + 0.35f * kl) * (1 + 0.2f * ks);
-        f0 *= 1 + 0.010f * Sin(t.lfo) + 0.025f * t.jit;
-        t.f0.Go(f0, C(0.01f));
+        float f0 = (front ? 950.f : 890.f) * (1 + 0.02f * SStep(4, 12, ss)) * (1 + 0.03f * (Clampf(lf, 0.5f, 1.5f) - 1)) * (1 + 0.06f * kl) * (1 + 0.05f * ks);
+        f0 *= 1 + 0.010f * Sin(t.lfo) + 0.012f * t.jit;
+        const float hold = SStep(1.5f, 4.0f, ss);
+        if (t.squeal.Quiet() || t.f0.s < 100) t.f0.Go(f0, 1.f);
+        else t.f0.Go(f0, C(0.03f) * hold);
         t.harsh.Go(kl, C(0.02f));
         t.active = !(t.hiss.Quiet() && t.scrub.Quiet() && t.squeal.Quiet() && t.off.Quiet());
         if (t.active) {
             t.sqBP.Set(t.f0.s, 20, fs); t.ngSq = NG(t.f0.s / 20 * 1.57f);
-            float fsc = (front ? 380.f : 320.f) * (1 + 0.2f * ssN);
+            float fsc = (front ? 380.f : 320.f) * (1 + 0.06f * SStep(4, 12, ss));   // (fixed band: no sweep as it dies away)
             t.scrubBP.Set(fsc, 2.0f, fs); t.ngSc = NG(fsc / 2.0f * 1.57f); t.fsc = fsc;
             float fo = 160 + 3 * spd; t.offBP.Set(fo, 1.0f, fs); t.ngOff = NG(fo / 1.0f * 1.57f);
         }
@@ -773,6 +786,15 @@ void AudioSynth::Control(const AudioFrame& f) {
     // road roar: 3-pole low-passed noise, energy mostly < 500 Hz (brown-ish, no hiss); a rougher surface
     // opens the filter slightly (grittier), still capped at 420 Hz
     float fr = std::fmin((70 + 2.2f * spd) * Clampf(0.9f + 0.12f * roughS, 0.95f, 1.12f), 420.f); roadL.Set(fr, 0.6f, fs); roadR.Set(fr * 1.07f, 0.6f, fs); road1L.Set(fr * 1.2f, fs); road1R.Set(fr * 1.3f, fs); ngRoad = NG(fr * 0.9f);
+    // body rumble: the tub and floor resonating (a broad 30-110 Hz band) under the structure-borne road vibration
+    // the suspension passes in (AudioFrame::bodyVib, from the physics). It follows the real road energy:
+    // louder on the old Mountain surface, over ripples, joints and kerbs, and with speed; on smooth fresh
+    // tarmac it is a low hum under the roar. Low frequencies only (no hiss), no modulator of its own (its
+    // level is the road's, ~50 ms, so there is nothing periodic to "whoop").
+    {
+        const float bv = Clampf(Fin(f.bodyVib, 0, 50) / 0.12f, 0, 4);
+        rumble.Go(0.010f * std::pow(bv, 0.8f) * SStep(2, 12, spd) * pf * roadMul, C(0.06f));
+    }
     // kerbs: rounded transverse ridges every 0.5 m -> rumble at speed / 0.5 Hz (per side)
     const float kerbSp = SStep(1, 25, spd) * pf;
     kerbL.Go(0.30f * kL * kerbSp, C(0.03f)); kerbR.Go(0.30f * kR * kerbSp, C(0.03f));
@@ -1026,6 +1048,9 @@ void AudioSynth::Ambient(float& L, float& R) {
         double p2 = s.stereo ? windPos : s.Off(windPos, 0.5);
         l += s.L(windPos) * s.gain * wi; r += s.R(p2) * s.gain * wi;
     } else if (wi > 1e-7f) WindVoice(l, r, nl, nr, wi);
+    // body rumble (mono-ish: the floor is under both ears)
+    const float rb = rumble.Next();
+    if (rb > 1e-7f) { const float c = rumLP1.Low(rumBP1.Band(nl)) * ngRum1, d = rumLP2.Low(rumBP2.Band(nr)) * ngRum2; l += (0.85f * c + 0.3f * d) * rb; r += (0.3f * c + 0.85f * d) * rb; }
     // kerb ridges
     const float kl = kerbL.Next(), kr = kerbR.Next(), kf = kerbF.Next();
     if (kl + kr > 1e-6f) {

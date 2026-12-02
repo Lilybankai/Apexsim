@@ -243,8 +243,13 @@ double SurfaceMap::Bump(double s, double t, double x, double z) const {
     double age = AgeAt(s);
     double patch = Smoothstep(0.12, -0.12, ch[1]);
     double rough = (0.55 + 1.0 * age) * (1 - 0.4 * patch);
-    double h = 0.0006 * rough * RoadNoise(x, z, 1.5)                    // fine texture (as the old flat asphalt at rough 1)
-             + 0.0016 * age * RoadNoise(x * 0.9 + 31.7, z * 0.9 - 17.3, 6.0); // long undulation: old surfaces are wavy
+    // fine texture (as the old flat asphalt at rough 1), plus waviness that grows with age (squared: a settled,
+    // patched old public-road base is wavy at 2-10 m, a fresh racing surface barely is). The waviness is what
+    // the chassis and the camera feel on the Mountain; Conrod's fresh tarmac stays smooth even at 280 km/h.
+    const double a2 = age * age;
+    double h = 0.0006 * rough * RoadNoise(x, z, 1.5)
+             + (0.0004 * age + 0.0020 * a2) * RoadNoise(x * 0.9 + 31.7, z * 0.9 - 17.3, 6.0)
+             + 0.0007 * a2 * RoadNoise(x * 1.1 - 5.3, z * 1.1 + 12.9, 2.5);
     double jd = ch[3];                                                   // transverse joint: rounded dip
     if (jd < 0.15) h -= (0.0010 + 0.0016 * age) * 0.5 * (1 + std::cos(kPi * jd / 0.15));
     double f = std::fmod(s, len_); if (f < 0) f += len_;

@@ -517,15 +517,27 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
             const double hv[7] = {hm.x, hm.y, hm.z, headRollDeg, headPitchDeg, bodyRollDeg, bodyPitchDeg};
             for (int k = 0; k < 7; k++) headMax[k] = std::max(headMax[k], std::fabs(hv[k]));
         }
-        // high-frequency camera vibration: road / kerb texture (high-passed suspension velocity from the
-        // sim), a speed-scaled floor (tyre roar, aero buffeting) and a little engine buzz. Tiny rotations:
-        // on screen they read as speed and surface, especially on triples. 0 = off.
+        // Camera vibration, physically driven (sim thread, head_motion.h ChassisVib): the chassis' own 4-25 Hz
+        // motion through the seat / neck resonators plus the structure-borne 15-45 Hz buzz from the four
+        // suspension forces. No noise generator: what you see is the road, kerbs, bumps and shift shunts the
+        // car actually receives (busier on the old Mountain surface than on Conrod). The physical amplitudes
+        // are tiny, so the slider scales them for visibility (default 0.5 = x4), soft-limited for kerb strikes.
         if (d.camShake > 0 && !rigidCam) {
-            auto n = [&](double s) { return 0.5 * std::sin(2 * kPi * 17.3 * now + s) + 0.3 * std::sin(2 * kPi * 23.9 * now + 2.1 * s) + 0.2 * std::sin(2 * kPi * 31.7 * now + 3.7 * s); };
-            double road = Clamp(rs.vibRoad / 0.08, 0.0, 2.0), spd = Clamp(rs.speed / 80, 0.0, 1.2);
-            double ampDeg = d.camShake * (0.05 * road + 0.010 * spd + 0.006 * rs.throttle * rs.rpm / 7400);
-            hm.y += d.camShake * 0.0012 * road * n(4.2);
-            headRot = headRot * Quat::AxisAngle({1, 0, 0}, ampDeg * kDeg * n(0.0)) * Quat::AxisAngle({0, 0, 1}, 0.6 * ampDeg * kDeg * n(1.3));
+            const double k = 8.0 * Clamp(d.camShake, 0.0, 2.0);
+            auto lim = [](double x, double L) { return L * std::tanh(x / L); };
+            hm.y += lim(k * rs.vibHeave, 0.004);
+            headRot = headRot * Quat::AxisAngle({1, 0, 0}, lim(k * rs.vibPitch, 0.6) * kDeg) * Quat::AxisAngle({0, 0, 1}, lim(k * rs.vibRoll, 0.6) * kDeg);
+        }
+        // View pitch ("chin down" / up): turns the head about the eye, screens and all, so the triple-screen
+        // geometry stays correct (Settings > Display). Look to apex (off by default): the head turns toward
+        // where the front wheels point, about the point ~20 m ahead on the arc (steer x 3.4), smoothed 0.25 s.
+        {
+            static double apexYaw = 0;
+            const double wheels = 0.5 * (rs.steer[FL] + rs.steer[FR]) / kDeg;
+            const double want = Clamp(d.apexLook, 0.0, 1.0) * Clamp(wheels * 3.4, -15.0, 15.0);
+            apexYaw += (want - apexYaw) * Clamp(dtF / 0.25, 0.0, 1.0);
+            if (std::fabs(apexYaw) > 1e-4) headRot = headRot * Quat::AxisAngle({0, 1, 0}, apexYaw * kDeg);
+            if (d.viewPitch != 0) headRot = headRot * Quat::AxisAngle({1, 0, 0}, -Clamp(d.viewPitch, -15.0, 10.0) * kDeg);
         }
         V3 eyeW = rs.pos + rs.rot.Rot(eyeL + hm);
         if (camYaw != 0 || camPitch != 0) headRot = headRot * Quat::AxisAngle({0, 1, 0}, camYaw * kDeg) * Quat::AxisAngle({1, 0, 0}, camPitch * kDeg);

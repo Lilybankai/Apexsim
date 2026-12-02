@@ -352,6 +352,9 @@ void Menu::DisplayPage(MenuContext& c, bool wizard) {
         ch |= SliderD("Seat up/down (cm)", d.seatY, -15, 15, "%.1f");
         ch |= SliderD("Seat fore/aft (cm)", d.seatZ, -20, 20, "%.1f");
         ch |= SliderD("Seat left/right (cm)", d.seatX, -15, 15, "%.1f");
+        ch |= SliderD("View pitch (deg, - = chin down)", d.viewPitch, -15, 10, "%+.1f");
+        Hint("Tilts your view about the eye, as if lowering or raising your chin; the screen geometry stays correct. 0 = straight ahead.");
+        ch |= SliderD("Look to apex (0 = off)", d.apexLook, 0, 1, "%.2f");
         Hint("The door mirrors re-aim themselves for the seat position. Fine-tune them here:");
         ch |= SliderD("Left mirror: outward (deg)", d.mirrorYawL, -10, 10, "%.1f"); ch |= SliderD("Left mirror: up (deg)", d.mirrorPitchL, -8, 8, "%.1f");
         ch |= SliderD("Right mirror: outward (deg)", d.mirrorYawR, -10, 10, "%.1f"); ch |= SliderD("Right mirror: up (deg)", d.mirrorPitchR, -8, 8, "%.1f");
@@ -473,9 +476,21 @@ void Menu::FfbPage(MenuContext& c, const SimStatus& st, bool wizard) {
     ImGui::Text("Wheel torque %.1f Nm   output %.0f %%   clipping %.1f %%", st.ffb.steerNm, std::fabs(st.ffb.out) * 100, st.ffb.clipPct);
     if (!wizard) {
         ch |= SliderD("Torque reference (Nm = 100 %)", f.refNm, 5, 80, "%.1f");
-        ch |= SliderD("Road", f.road, 0, 3); ch |= SliderD("Kerbs", f.kerbs, 0, 2); ch |= SliderD("Tyre slip", f.slips, 0, 3);
-        ch |= SliderD("ABS", f.abs, 0, 2); ch |= SliderD("Lock-ups", f.lockups, 0, 2); ch |= SliderD("Wheelspin", f.wheelspin, 0, 2);
-        ch |= SliderD("Engine", f.engine, 0, 2); ch |= SliderD("Centre boost", f.centerBoost, 0, 0.3);
+        ImGui::SeparatorText("Effect layers (0 = off, 1 = default strength)");
+        Hint("All layers are added to the steering torque and go through the same strength, limiter and smoothing, so they stay safe at any setting. Road texture is the tyres riding the surface (old patched Mountain tarmac is busier than Conrod); the others are cues for events.");
+        ch |= SliderD("Road texture (tyres on the surface)", f.roadTexture, 0, 3);
+        ch |= SliderD("Kerb rumble", f.kerbs, 0, 2);
+        ch |= SliderD("Tyre scrub near the limit", f.slips, 0, 3);
+        ch |= SliderD("ABS pulse", f.abs, 0, 2);
+        ch |= SliderD("Wheel lock-up", f.lockups, 0, 2); ch |= SliderD("Wheelspin", f.wheelspin, 0, 2);
+        ch |= SliderD("Gearshift kick", f.gearShift, 0, 2);
+        ch |= SliderD("Impacts (walls, bump stops)", f.impacts, 0, 2);
+        ch |= SliderD("Engine vibration", f.engine, 0, 2);
+        ch |= SliderD("Road detail in the steering torque", f.road, 0, 3);
+        if (ImGui::Button("Effect defaults")) { FfbSettings def; f.roadTexture = def.roadTexture; f.kerbs = def.kerbs; f.slips = def.slips; f.abs = def.abs; f.lockups = def.lockups; f.wheelspin = def.wheelspin; f.gearShift = def.gearShift; f.impacts = def.impacts; f.engine = def.engine; f.road = def.road; ch = true; }
+        ImGui::SameLine(); if (ImGui::Button("Effects off (pure steering torque)")) { f.roadTexture = f.kerbs = f.slips = f.abs = f.lockups = f.wheelspin = f.gearShift = f.impacts = f.engine = 0; ch = true; }
+        ImGui::SeparatorText("Steering feel");
+        ch |= SliderD("Centre boost", f.centerBoost, 0, 0.3);
         ch |= SliderD("Damper gain", f.damperGain, 0, 0.5); ch |= SliderD("Minimum damper", f.minimumDamper, 0, 1); ch |= SliderD("Dynamic damping", f.dynamicDamping, 0, 1);
         ch |= SliderD("Low-speed damping", f.lowSpeedDamping, 0, 1.5); ch |= SliderD("High-speed damping", f.hsDamping, 0, 1);
         ch |= SliderD("Soft lock", f.softLock, 0, 1.5); ch |= SliderD("Output limit", f.masterLimit, 0.1, 1);
@@ -596,7 +611,8 @@ void Menu::DrawSettings(MenuContext& c, const SimStatus& st) {
             ch |= SliderD("Body roll / pitch visibility", d.bodyMotion, 0, 5, "%.2f");
             Hint("Scales the roll and pitch of the car body on its springs as drawn (the cockpit and the view move together, the horizon tilts). 1 = physical: a GT3 is stiff, about 0.7 deg of roll at 2.4 g and 0.3 deg of dive at 2 g, invisible at the true field of view. 0 = the view stays level with the road.");
             ImGui::Spacing();
-            ch |= SliderD("Camera vibration (road, kerbs, engine)", d.camShake, 0, 2, "%.2f");
+            ch |= SliderD("Camera vibration (road, kerbs, bumps)", d.camShake, 0, 2, "%.2f");
+            Hint("Physically driven: the chassis' own vibration and the buzz the suspension passes into the tub. Busier on the old Mountain surface than on Conrod; kerbs and shifts come through.");
             if (ImGui::Button("Defaults")) { DisplaySettings def; d.headMotion = def.headMotion; d.headLat = def.headLat; d.headLon = def.headLon; d.headVert = def.headVert; d.bodyMotion = def.bodyMotion; d.camShake = def.camShake; ch = true; }
             ImGui::SameLine(); if (ImGui::Button("Off (rigid camera)")) { d.headMotion = 0; d.bodyMotion = 1; d.camShake = 0; ch = true; }
             ImGui::Spacing();

@@ -25,3 +25,4 @@ apexsim.log
 personal_best_*.txt
 # car model: the source .glb is tracked (see model/LICENSE.txt); the bake cache is rebuilt locally
 data/cars/*/model/cache/
+.claude/

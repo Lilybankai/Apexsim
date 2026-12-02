@@ -18,7 +18,10 @@ struct RenderState {
     double steerWheelDeg = 0;
     V3 accelLocal;              // body-frame acceleration (m/s^2), smoothed ~50 ms
     V3 headD;                   // driver head displacement vs the chassis at strength 1 (body frame, m; head_motion.h)
-    double vibRoad = 0;         // RMS of high-passed suspension velocity (m/s): road/kerb texture for camera shake
+    double vibRoad = 0;         // RMS of high-passed suspension velocity (m/s): road/kerb texture (envelope)
+    // camera vibration at strength 1 (head_motion.h ChassisVib): chassis 4-25 Hz through the seat/neck
+    // resonators + the structure-borne 15-45 Hz buzz from the suspension forces. deg, deg, m
+    double vibPitch = 0, vibRoll = 0, vibHeave = 0;
     double rpm = 0, throttle = 0, speed = 0;
 };
 
@@ -115,6 +118,7 @@ private:
     double simTime_ = 0;
     double tvLp_[4] = {}, vibE_ = 0;   // camera vibration envelope (sim thread)
     HeadMotion head_;                  // driver head spring-damper model (sim thread)
+    ChassisVib vib_;                   // physically driven camera vibration (sim thread)
     Audio* audio_ = nullptr; AudioFrame af_;   // persistent: the frame helper keeps peak-holds in it
     int64_t qpc0_ = 0;
     Car car_;

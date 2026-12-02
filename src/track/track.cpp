@@ -147,6 +147,19 @@ double Track::ProjectSeg(int i, double x, double z, double& t, double& u) const 
     return ex * ex + ez * ez;
 }
 
+double Track::CentreH(int seg, double u, double* slope) const {
+    const int n = (int)pts.size();
+    const TrackPoint& P = pts[(seg - 1 + n) % n]; const TrackPoint& A = pts[seg];
+    const TrackPoint& B = pts[(seg + 1) % n]; const TrackPoint& Q = pts[(seg + 2) % n];
+    auto hd = [](const V3& a, const V3& b) { return std::max(0.05, std::sqrt((b.x - a.x) * (b.x - a.x) + (b.z - a.z) * (b.z - a.z))); };
+    const double d0 = hd(P.p, A.p), d1 = hd(A.p, B.p), d2 = hd(B.p, Q.p);
+    const double mA = (B.p.y - P.p.y) / (d0 + d1), mB = (Q.p.y - A.p.y) / (d1 + d2);   // slopes at A and B
+    const double u2 = u * u, u3 = u2 * u;
+    const double h = (2 * u3 - 3 * u2 + 1) * A.p.y + (u3 - 2 * u2 + u) * d1 * mA + (-2 * u3 + 3 * u2) * B.p.y + (u3 - u2) * d1 * mB;
+    if (slope) *slope = ((6 * u2 - 6 * u) * A.p.y + (3 * u2 - 4 * u + 1) * d1 * mA + (-6 * u2 + 6 * u) * B.p.y + (3 * u2 - 2 * u) * d1 * mB) / d1;
+    return h;
+}
+
 // Ground height at (x,z) using centreline segment `seg`: road (+bank, kerb lip), blending to the
 // terrain over 6 m beyond the kerb. surf/blend are optional outputs.
 double Track::SurfaceH(int seg, double x, double z, int* surf, double* blend) const {
@@ -155,7 +168,7 @@ double Track::SurfaceH(int seg, double x, double z, int* surf, double* blend) co
     const TrackPoint& A = pts[seg]; const TrackPoint& B = pts[(seg + 1) % n];
     double hw = Lerp(A.halfWidth, B.halfWidth, u), bank = Lerp(A.bank, B.bank, u);
     double kerbW = t > 0 ? Lerp(A.kerbR, B.kerbR, u) : Lerp(A.kerbL, B.kerbL, u);
-    double roadH = Lerp(A.p.y, B.p.y, u) - std::tan(bank) * t;
+    double roadH = CentreH(seg, u) - std::tan(bank) * t;
     double at = std::fabs(t), edge = hw + kerbW;
     int s = SURF_ASPHALT;
     if (at > edge) s = t > 0 ? (u < 0.5 ? A.surfR : B.surfR) : (u < 0.5 ? A.surfL : B.surfL);
@@ -192,7 +205,7 @@ GroundHit Track::Query(double x, double z, int hint) const {
     if (blend <= 0) {
         // on the road: analytic normal from the centreline slope and banking
         double bank = Lerp(A.bank, B.bank, bestU);
-        double slopeF = (B.p.y - A.p.y) / std::max(0.1, Len(V3{B.p.x - A.p.x, 0, B.p.z - A.p.z}));
+        double slopeF; CentreH(best, bestU, &slopeF);
         V3 tf = Norm(A.fwd + V3{0, slopeF, 0}), tr = Norm(A.right + V3{0, -std::tan(bank), 0});
         g.n = Norm(Cross(tf, tr));
     } else {
@@ -216,6 +229,7 @@ V3 Track::At(double s, double t, V3* fwd) const {
     double segL = (lo + 1 < n ? B.s : length) - A.s;
     double u = segL > 0 ? (s - A.s) / segL : 0;
     V3 p = A.p + (B.p - A.p) * u;
+    p.y = CentreH(lo, u);
     V3 r = Norm(A.right * (1 - u) + B.right * u);
     if (fwd) *fwd = Norm(A.fwd * (1 - u) + B.fwd * u);
     double bank = Lerp(A.bank, B.bank, u);

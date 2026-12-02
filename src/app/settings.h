@@ -28,7 +28,11 @@ struct DisplaySettings {
     // Body roll / pitch visibility: scales the chassis roll and pitch from the suspension as drawn (car
     // and view together; 1 = physical, a GT3 only rolls ~0.7 deg at 2.4 g, 0 = horizon-locked to the road)
     double bodyMotion = 2.5;
-    double camShake = 0.5;      // high-frequency camera vibration from road/kerbs/engine (0 off, 1 = strong)
+    double camShake = 0.5;      // camera vibration from the chassis (road, kerbs, bumps, shifts; 0 off, 1 = strong)
+    // view direction aids: pitch the head about the eye ("lower the chin" = negative), keeping the screen
+    // geometry; look-to-apex turns the head toward where the front wheels point (0 off .. 1)
+    double viewPitch = 0;       // deg, -15..+10 (+ = look up)
+    double apexLook = 0;        // 0..1
     double exposure = 1.0;
     // graphics
     int quality = 2;            // 0 Low, 1 Medium, 2 High, 3 Ultra

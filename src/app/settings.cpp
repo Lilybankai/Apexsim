@@ -29,6 +29,8 @@ static void BindAll(Ini& ini, AppSettings& a, bool load) {
     ini.Bind(s, "headLat", d.headLat, load); ini.Bind(s, "headLon", d.headLon, load); ini.Bind(s, "headVert", d.headVert, load);
     ini.Bind(s, "bodyMotion", d.bodyMotion, load);
     ini.Bind(s, "camShake", d.camShake, load);
+    ini.Bind(s, "viewPitch", d.viewPitch, load); ini.Bind(s, "apexLook", d.apexLook, load);
+    if (load) { d.viewPitch = Clamp(std::isfinite(d.viewPitch) ? d.viewPitch : 0.0, -15.0, 10.0); d.apexLook = Clamp(std::isfinite(d.apexLook) ? d.apexLook : 0.0, 0.0, 1.0); }
     ini.Bind(s, "quality", d.quality, load); ini.Bind(s, "dynRes", d.dynRes, load); ini.Bind(s, "dynTargetFps", d.dynTargetFps, load);
     ini.Bind(s, "resScale", d.resScale, load); ini.Bind(s, "timeOfDay", d.timeOfDay, load);
     ini.Bind(s, "cloudCover", d.cloudCover, load); ini.Bind(s, "haze", d.haze, load);
@@ -68,6 +70,7 @@ static void BindAll(Ini& ini, AppSettings& a, bool load) {
     ini.Bind(s, "gain", f.gain, load); ini.Bind(s, "refNm", f.refNm, load); ini.Bind(s, "road", f.road, load);
     ini.Bind(s, "kerbs", f.kerbs, load); ini.Bind(s, "slips", f.slips, load); ini.Bind(s, "abs", f.abs, load);
     ini.Bind(s, "lockups", f.lockups, load); ini.Bind(s, "wheelspin", f.wheelspin, load); ini.Bind(s, "engine", f.engine, load);
+    ini.Bind(s, "roadTexture", f.roadTexture, load); ini.Bind(s, "gearShift", f.gearShift, load); ini.Bind(s, "impacts", f.impacts, load);
     ini.Bind(s, "centerBoost", f.centerBoost, load);
     ini.Bind(s, "minimumDamper", f.minimumDamper, load); ini.Bind(s, "damperGain", f.damperGain, load); ini.Bind(s, "dynamicDamping", f.dynamicDamping, load);
     ini.Bind(s, "lowSpeedDamping", f.lowSpeedDamping, load); ini.Bind(s, "hsDamping", f.hsDamping, load);

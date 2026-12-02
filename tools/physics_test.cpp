@@ -11,6 +11,8 @@
 #include "../src/ffb/ffb.h"
 #include "../src/core/ini.h"
 #include "../src/track/racing_line.h"
+#include "../src/sim/head_motion.h"
+#include "../src/audio/audio_frame.h"
 
 static const double DT = 0.001;
 static CarParams gP;
@@ -263,6 +265,31 @@ static void SteadyCorner(Car& c, double kmh, double steer, double secs) {
     }
 }
 
+// Balance: steady corners at a steering angle whose kinematic (low-speed) lateral acceleration would be
+// 1.0 g; yaw rate vs the kinematic yaw rate v * delta / L. < 1 = understeer (the car needs more lock than
+// the geometry), > 1 = oversteer. A GT3 is set up near neutral-to-mild-understeer, more stable at speed.
+static void TestBalance() {
+    printf("[balance] steady yaw / kinematic yaw at the steering of a 1 g kinematic corner:");
+    bool ok = true;
+    for (double kmh : {100.0, 180.0, 250.0}) {
+        Car c = NewCar(); Accelerate(c, kmh);
+        double v = kmh / 3.6, delta = gP.wheelbase * 9.81 / (v * v);           // road-wheel angle (rad)
+        double steer = delta / kDeg * gP.steerRatio / (gP.wheelRotation / 2);
+        SteadyCorner(c, kmh, steer, 4.0);
+        CarInput in; in.steer = steer; double yaw = 0, lat = 0, integ = 0;
+        for (int i = 0; i < 1000; i++) {
+            double err = kmh - Driver::Kmh(c); integ = Clamp(integ + err * DT, -5.0, 5.0);
+            in.throttle = Clamp(0.3 + err * 0.15 + integ * 0.4, 0.0, 1.0);
+            AutoShift(c, in); c.Step(in, DT); yaw += c.angVel.y; lat += c.tel.latG;
+        }
+        yaw /= 1000; lat /= 1000;
+        double kin = Driver::Kmh(c) / 3.6 * delta / gP.wheelbase, ratio = yaw / kin;
+        printf(" %3.0f km/h %.2f (%.2f g, %.1f deg wheel)", kmh, ratio, lat, steer * gP.wheelRotation / 2);
+        if (kmh > 200 && ratio > 1.25) ok = false;
+    }
+    printf(" -> %s\n", ok ? "PASS" : "CHECK (twitchy at speed)");
+}
+
 // (a) Power oversteer on corner exit: steady 2nd-gear corner at ~1.1 g, then full throttle.
 //  open loop: steering held, nobody reacts -> how fast does it get away (yaw accel, time from rear
 //             slip onset to 10 deg / 20 deg body slip)?
@@ -328,7 +355,7 @@ static void TestTrailBrake() {
 }
 
 // Straight test road (4 km up +z, return leg far away) with an optional crest and optional kerbs.
-static Track MakeStraight(double crestH, double crestL, double kerbW, double kerbH) {
+static Track MakeStraight(double crestH, double crestL, double kerbW, double kerbH, double halfW = 7.0) {
     Track tr; tr.name = "straight";
     std::vector<V3> c;
     for (double z = -1000; z < 3500; z += 2) c.push_back({0, crestH * std::exp(-std::pow((z - 1500) / std::max(1.0, crestL), 2)), z});
@@ -336,7 +363,7 @@ static Track MakeStraight(double crestH, double crestL, double kerbW, double ker
     for (double z = 3500; z > -1000; z -= 2) c.push_back({800, 0, z});
     for (double x = 800; x > 0; x -= 2) c.push_back({x, 0, -1000});
     for (auto& p : c) {
-        TrackPoint q{p, 7.0, 0, kerbW, kerbW, 0, {}, {}}; q.surfL = q.surfR = SURF_GRASS; q.kerbH = kerbH;
+        TrackPoint q{p, halfW, 0, kerbW, kerbW, 0, {}, {}}; q.surfL = q.surfR = SURF_GRASS; q.kerbH = kerbH;
         tr.pts.push_back(q);
     }
     tr.Finalize();
@@ -346,7 +373,7 @@ static Track MakeStraight(double crestH, double crestL, double kerbW, double ker
 // (c) High-speed stability: 260 km/h over a crest (~0.4 g unload) with a small steering input (a kink),
 //     once flat out and once lifting at the crest. Must not step out.
 static void TestCrest() {
-    static Track tr = MakeStraight(3.0, 90.0, 0, 0.025);
+    static Track tr = MakeStraight(3.0, 90.0, 0, 0.025, 15.0); // wide: the open-loop kink drifts the car ~7 m across
     for (int lift = 0; lift < 2; lift++) {
         Car c; c.Init(gP, &tr); c.Reset({0, 0, 0}, 0); c.SetTyreTemps(gP.front.tyre.optTemp);
         double v0 = 260 / 3.6; c.vel = c.Fwd() * v0;
@@ -461,6 +488,74 @@ static void TestFfbCounterSteer() {
     printf("[ffb counter-steer] corner %+.1f Nm (+ = pushes right). Sliding at beta 5/10/15 deg: lock held %+.1f/%+.1f/%+.1f Nm, wheel centred %+.1f/%+.1f/%+.1f Nm -> %s\n",
            tq0, held[0], held[1], held[2], centred[0], centred[1], centred[2],
            (k == 3 && centred[0] < -2 && centred[1] < -2 && centred[2] < -2) ? "PASS (rim pulls into the counter-steer)" : "CHECK");
+}
+
+// Tyre transient: how far the car travels before the front slip angle answers a +6 deg steering-wheel step
+// (63 % of its 60 ms value), from straight running (small slip) and from a front slide (rho > 1), for this
+// tyre model and for the same car with a constant relaxation length (the old model). The relaxation length
+// now follows the tyre's local cornering stiffness and load: about the same on centre, clearly shorter once
+// sliding, so a slide answers the counter-steer sooner.
+static double SlipResponse(const CarParams& cp, bool slide, double* rho) {
+    CarParams keep = gP; gP = cp;
+    Car c = NewCar(); Accelerate(c, 100);
+    double base = 0; CarInput in;
+    if (slide) { SteadyCorner(c, 100, 0.42, 3.0); base = 0.42; }
+    else for (int i = 0; i < 300; i++) { in.throttle = 0.3; in.steer = 0; c.Step(in, DT); }
+    if (rho) *rho = 0.5 * (c.w[FL].rho + c.w[FR].rho);
+    const double a0 = c.w[FL].alphaDeg, v = c.tel.speed;
+    std::vector<double> a; in.throttle = slide ? c.tel.throttle : 0.3;
+    for (int i = 0; i < 60; i++) { in.steer = base + 0.03; c.Step(in, DT); a.push_back(c.w[FL].alphaDeg); }
+    double target = a0 + 0.63 * (a.back() - a0), t63 = 0.06;
+    for (size_t i = 0; i < a.size(); i++) if ((a.back() > a0) ? a[i] >= target : a[i] <= target) { t63 = (i + 1) * DT; break; }
+    gP = keep;
+    return t63 * v;
+}
+static void TestTyreTransient() {
+    CarParams old = gP;
+    for (TyreParams* t : {&old.front.tyre, &old.rear.tyre}) { t->relaxMinFrac = 1; t->relaxLoadExp = 0; }
+    double r0, r1, s0 = SlipResponse(gP, false, &r0), s1 = SlipResponse(gP, true, &r1), o0 = SlipResponse(old, false, nullptr), o1 = SlipResponse(old, true, nullptr);
+    bool ok = s0 > 0.7 * o0 && s0 < 1.3 * o0 && s1 < 0.9 * o1;
+    printf("[tyre transient] front slip answers a steering step after %.2f m on centre (rho %.2f; constant-relaxation model %.2f m) and %.2f m in a front slide (rho %.2f; constant model %.2f m, %+.0f%%) -> %s\n",
+           s0, r0, o0, s1, r1, o1, (s1 / o1 - 1) * 100, ok ? "PASS (as stable on centre, quicker in a slide)" : "CHECK");
+}
+
+// FFB effect layers: each event layer fires at the right moment with a sane size, and the whole stack stays
+// safe at the worst case (every layer slider at its maximum, gain 1.5): never past the output limit, never
+// faster than the slew limit, fades to zero when the sim stops, exactly zero when FFB is disabled.
+static void TestFfbLayers() {
+    // (1) worst case on a kerb with shifts and ABS
+    static Track tr = MakeStraight(0, 1, 1.2, 0.025);
+    Car c; c.Init(gP, &tr); c.Reset({0, 0, 0}, 0); c.SetTyreTemps(gP.front.tyre.optTemp);
+    double v0 = 150 / 3.6; c.vel = c.Fwd() * v0;
+    for (int j = 0; j < 4; j++) c.w[j].omega = v0 / (j < 2 ? gP.front.tyre.radius : gP.rear.tyre.radius);
+    c.gear = 3;
+    Ffb ffb; FfbSettings fs; fs.gain = 1.5; fs.roadTexture = 3; fs.kerbs = 2; fs.slips = 3; fs.abs = 2; fs.lockups = 2; fs.wheelspin = 2;
+    fs.gearShift = 2; fs.impacts = 2; fs.engine = 2; fs.road = 3;
+    double maxOut = 0, maxStep = 0, prev = 0, pk[5] = {}; int hint = -1;
+    const double tOn = 7.0 + 1.2 * 0.55 - gP.front.track / 2;
+    CarInput in;
+    for (int i = 0; i < 12000; i++) {
+        GroundHit g = tr.Query(c.pos.x, c.pos.z, hint); hint = g.seg;
+        double tgt = c.pos.z > 60 ? tOn : 0.0; V3 f = c.Fwd();
+        in.steer = Clamp(-(g.t - tgt) * 0.02 - std::atan2(f.x, f.z) * 1.2 - c.angVel.y * 0.05, -0.15, 0.15);
+        bool braking = i > 8000;
+        in.throttle = braking ? 0 : 1; in.brake = braking ? 1 : 0;
+        in.shiftUp = !braking && c.tel.rpm > 7000 && c.gear < 6; in.shiftDown = braking && c.tel.rpm < 4000 && c.gear > 2 && (i % 200) == 0;
+        c.Step(in, DT);
+        if (i == 9000) { c.tel.wallHits++; c.tel.lastImpact = 12; }   // a wall hit (event only)
+        double damp, out = ffb.Tick(fs, c, in.steer * gP.wheelRotation / 2, 0, gP.wheelRotation, true, DT, &damp);
+        maxOut = std::max(maxOut, std::fabs(out)); if (i) maxStep = std::max(maxStep, std::fabs(out - prev)); prev = out;
+        FfbStatus st = ffb.Status();
+        const double lay[5] = {st.kerb, st.absFx, st.gear, st.impact, st.engine};
+        for (int k = 0; k < 5; k++) pk[k] = std::max(pk[k], std::fabs(lay[k]) / 2.0);   // per unit slider
+    }
+    // sim stops: fade to zero; FFB disabled: exactly zero
+    double after = 0; for (int i = 0; i < 300; i++) { double damp; after = ffb.Tick(fs, c, 0, 0, gP.wheelRotation, false, DT, &damp); }
+    FfbSettings off = fs; off.enabled = false; double damp; double dis = ffb.Tick(off, c, 0, 0, gP.wheelRotation, true, DT, &damp);
+    bool ok = maxOut <= fs.masterLimit + 1e-9 && maxStep <= 0.05 + 1e-9 && std::fabs(after) < 0.01 && dis == 0.0 &&
+              pk[0] > 0.02 && pk[1] > 0.02 && pk[2] > 0.02 && pk[3] > 0.05 && pk[4] > 0.001 && pk[4] < 0.02;
+    printf("[ffb layers] peaks per unit slider: kerb %.3f, ABS %.3f, gearshift %.3f, impact %.3f, engine %.4f; worst case (all layers max, gain 1.5): out max %.2f (limit %.2f), max step %.3f/ms (slew 0.05); 0.3 s after stop %.4f, disabled %.1f -> %s\n",
+           pk[0], pk[1], pk[2], pk[3], pk[4], maxOut, fs.masterLimit, maxStep, after, dis, ok ? "PASS (events present, always within limits, zero on stop)" : "CHECK");
 }
 
 // Tyre warm-up: cold (35 C) car, repeated 1.4 g corners + straights; grip factor over "laps".
@@ -611,6 +706,13 @@ static void TestLap(const std::string& trackName, int laps) {
     double best = 0; std::vector<double> times;
     LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
     double lp8 = 0, lp400 = 0, prevTq = 0, rq[2] = {}, rn[2] = {}, hfE = 0, allE = 0;
+    // FFB effect layers on the same lap (default settings, wheel "running"): road texture RMS by section,
+    // kerb layer, output limits and slew, and the high-frequency residue of the layers (aliasing check)
+    Ffb ffb; FfbSettings fs; double fxq[2] = {}, outq[2] = {}, kerbPk = 0, kerbQ = 0, kerbN = 0, maxOut = 0, maxSlew = 0, prevOut = 0;
+    double fxLp400 = 0, fxHf = 0, fxAll = 0; int ffbN = 0;
+    // camera vibration source (sim.cpp's ChassisVib) by section: pitch / heave RMS
+    ChassisVib vib; double vq[2][2] = {}, vn[2] = {}, vaq[2][2] = {}, bq[2][2] = {}, bvq[3] = {}, bvn[3] = {};
+    AudioFrame af;   // body rumble source for the audio (AudioFrame::bodyVib)
     std::vector<double> vAct(tr.pts.size(), 0), vTgt(tr.pts.size(), 0), eLat(tr.pts.size(), 0); // last lap trace (-trace lapv)
     static GStats gs; gs = GStats{};
     while (done < laps && t < 200.0 * laps) {
@@ -628,6 +730,31 @@ static void TestLap(const std::string& trackName, int laps) {
                 hfE += hf * hf; allE += hp * hp;
             }
             prevTq = tq;
+            double damp; double out = ffb.Tick(fs, c, 0, 0, gP.wheelRotation, true, DT, &damp);
+            FfbStatus fst = ffb.Status();
+            if (ffbN++ > 0) maxSlew = std::max(maxSlew, std::fabs(out - prevOut));
+            prevOut = out; maxOut = std::max(maxOut, std::fabs(out));
+            fxLp400 += (fst.effects - fxLp400) * (DT / (1 / (2 * kPi * 400) + DT));
+            if (done >= 1) { double h4 = fst.effects - fxLp400; fxHf += h4 * h4; fxAll += fst.effects * fst.effects; }
+            if (c.tel.speed > 28 && std::fabs(c.tel.latG) < 0.4 && done >= 1) {
+                double age = tr.surf.AgeAt(g.s); int k = age > 0.7 ? 1 : (age < 0.45 ? 0 : -1);
+                if (k >= 0) { fxq[k] += fst.tex * fst.tex; outq[k] += hp * hp; }
+            }
+            if (done >= 1 && (c.w[FL].surface == SURF_KERB || c.w[FR].surface == SURF_KERB) && c.tel.speed > 15) {
+                double kv = fst.tex + fst.kerb; kerbQ += kv * kv; kerbN++; kerbPk = std::max(kerbPk, std::fabs(kv));
+            }
+            vib.Step(c.vel, c.angVel, c.rot, V3{gP.eyeX, gP.eyeY, gP.eyeZ}, DT, false);
+            { double fsw[4]; for (int k = 0; k < 4; k++) fsw[k] = c.w[k].fsAvg; vib.StepWheels(fsw, DT, false); }
+            AudioFrameFromCar(c, in.throttle, af, DT);
+            if (done >= 1 && c.tel.speed > 15) {
+                bool kerbNow = c.w[FL].surface == SURF_KERB || c.w[FR].surface == SURF_KERB || c.w[RL].surface == SURF_KERB || c.w[RR].surface == SURF_KERB;
+                double age = tr.surf.AgeAt(g.s); int k = kerbNow ? 2 : (age > 0.7 ? 1 : (age < 0.45 ? 0 : -1));
+                if (k >= 0 && (k == 2 || (c.tel.speed > 28 && std::fabs(c.tel.latG) < 0.4))) { bvq[k] += af.bodyVib; bvn[k]++; }
+            }
+            if (c.tel.speed > 28 && std::fabs(c.tel.latG) < 0.4 && done >= 1) {
+                double age = tr.surf.AgeAt(g.s); int k = age > 0.7 ? 1 : (age < 0.45 ? 0 : -1);
+                if (k >= 0) { vq[k][0] += vib.pitch * vib.pitch; vq[k][1] += vib.heave * vib.heave; vn[k]++; vaq[k][0] += vib.cH.aRms; vaq[k][1] += vib.cP.aRms; bq[k][0] += vib.buzzP * vib.buzzP; bq[k][1] += vib.buzzH * vib.buzzH; }
+            }
         }
         if (g.seg >= 0) { vAct[g.seg] = c.tel.speed; vTgt[g.seg] = ap.target; eLat[g.seg] = ap.lineErr; }
         if (done == laps - 1) gs.Tick(c, g.s, DT);
@@ -670,6 +797,25 @@ static void TestLap(const std::string& trackName, int laps) {
         bool ok = old > 0.05 && old < 1.5 && old > sm && hfFrac < 0.2;
         printf("[road texture FFB] rim torque > 8 Hz RMS: smooth sections %.3f Nm, old Mountain surface %.3f Nm; > 400 Hz residue %.1f%% -> %s\n",
                sm, old, hfFrac * 100, ok ? "PASS (noticeable, not noisy)" : "CHECK");
+        // effect layers: normalised units (1 = refNm of steering torque before gain); "eq. Nm" = x refNm, the
+        // same scale as the steering torque above; "rim Nm" = at the default gain on a 9 Nm base (MOZA R9)
+        double tS = std::sqrt(fxq[0] / rn[0]), tO = std::sqrt(fxq[1] / rn[1]), kR = kerbN > 0 ? std::sqrt(kerbQ / kerbN) : 0;
+        double rim = fs.gain * 9.0, hf2 = fxAll > 0 ? std::sqrt(fxHf / fxAll) : 0;
+        bool ok2 = tS > 0.02 && tO > 1.4 * tS && tO < 0.2 && kR > tO && maxOut <= fs.masterLimit + 1e-9 && maxSlew <= 0.05 + 1e-9 && hf2 < 0.10;
+        printf("[ffb road texture layer] RMS smooth %.3f (%.2f eq. Nm, %.2f Nm at the rim), Mountain %.3f (%.2f eq. Nm, %.2f rim Nm), on kerbs %.3f (peak %.2f); "
+               "out max %.2f (limit %.2f), max step %.3f/ms (slew 0.05), layers > 400 Hz %.1f%% -> %s\n",
+               tS, tS * fs.refNm, tS * rim, tO, tO * fs.refNm, tO * rim, kR, kerbPk, maxOut, fs.masterLimit, maxSlew, hf2 * 100,
+               ok2 ? "PASS (alive, busier on the old surface, within limits, no aliasing)" : "CHECK");
+        if (vn[0] > 0 && vn[1] > 0) {
+            double pS = std::sqrt(vq[0][0] / vn[0]), pO = std::sqrt(vq[1][0] / vn[1]), hS = std::sqrt(vq[0][1] / vn[0]), hO = std::sqrt(vq[1][1] / vn[1]);
+            double bPS = std::sqrt(bq[0][0] / vn[0]), bPO = std::sqrt(bq[1][0] / vn[1]), bHS = std::sqrt(bq[0][1] / vn[0]), bHO = std::sqrt(bq[1][1] / vn[1]);
+            printf("[camera buzz] structure-borne (15-45 Hz wheel forces) RMS: smooth %.4f deg / %.3f mm, Mountain %.4f deg / %.3f mm; audio body rumble source %.3f / %.3f m/s2, on kerbs %.3f\n",
+                   bPS, bHS * 1000, bPO, bHO * 1000, bvn[0] ? bvq[0] / bvn[0] : 0.0, bvn[1] ? bvq[1] / bvn[1] : 0.0, bvn[2] ? bvq[2] / bvn[2] : 0.0);
+            bool ok3 = pS + bPS > 0.002 && pO + bPO > 1.4 * (pS + bPS) && hO + bHO > hS + bHS;
+            printf("[camera vibration] seat accel (4-25 Hz) RMS vertical %.2f / %.2f m/s2, pitch %.1f / %.1f rad/s2; head nod / heave RMS at speed: smooth %.4f deg / %.3f mm, Mountain %.4f deg / %.3f mm -> %s\n",
+                   std::sqrt(vaq[0][0] / vn[0]), std::sqrt(vaq[1][0] / vn[1]), std::sqrt(vaq[0][1] / vn[0]), std::sqrt(vaq[1][1] / vn[1]),
+                   pS, hS * 1000, pO, hO * 1000, ok3 ? "PASS (living buzz, Mountain busier)" : "CHECK");
+        }
     }
 }
 
@@ -761,6 +907,7 @@ int main(int argc, char** argv) {
     printf("APEXSIM physics test - %s, %.0f kg\n", gP.name.c_str(), gP.mass);
     if (gPadOnly) { TestPadLap(gLapTrack.empty() ? "bathurst" : gLapTrack, 2, false); TestPadLap(gLapTrack.empty() ? "bathurst" : gLapTrack, 2, true); return 0; }
     if (!gBake.empty()) { BakeLine(gBake); return 0; }
+    if (gTrace == "layers") { TestFfbLayers(); TestTyreTransient(); return 0; }
     if (!gLapTrack.empty()) { TestLap(gLapTrack, gLaps); return 0; }
     PrintTyre();
     TestStandstill();
@@ -769,6 +916,7 @@ int main(int argc, char** argv) {
     TestSkidpad(100);
     TestSkidpad(200);
     TestStepSteer();
+    TestBalance();
     TestLiftOff();
     TestWalls();
     printf("--- feel / catchability (M3) ---\n");
@@ -779,6 +927,8 @@ int main(int argc, char** argv) {
     TestKerbs();
     TestFfb();
     TestFfbCounterSteer();
+    TestFfbLayers();
+    TestTyreTransient();
     TestThermal();
     printf("--- track surface (M7) ---\n");
     TestSurfaceDeterminism();

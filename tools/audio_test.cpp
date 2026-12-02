@@ -430,6 +430,24 @@ static void AmbientChecks() {
         printf("  paving joint thump: peak %.3f vs road %.3f (x%.2f) -> %s\n", thump, quiet, thump / std::max(1e-9, quiet), ok2 ? "PASS" : "FAIL");
         b.Done();
     }
+    { // body rumble (AudioFrame::bodyVib from the suspension forces): louder with more road vibration, low
+      // frequency only (no hiss), no modulation of its own (steady input -> steady rumble, no whoop)
+        double rms[3], lo[3], hf[3], mod[3]; const float bv[3] = {0.0f, 0.06f, 1.0f};
+        for (int k = 0; k < 3; k++) {
+            Bus b; b.Init(0, 0, 1);
+            AudioFrame f = BaseFrame(); f.speed = 40; for (int i = 0; i < 4; i++) f.wheelSpeed[i] = 40; f.bodyVib = bv[k];
+            size_t f0 = Hold(b, f, 2.0);
+            Spec s = Spectrum(b.pcm, f0 + 96000 - 32768, 32768);
+            rms[k] = Rms(b.pcm, f0 + 48000, f0 + 96000);
+            lo[k] = BandPow(s, 25, 120); hf[k] = 10 * std::log10((BandPow(s, 2000, 10000) + 1e-20) / (BandPow(s, 20, 10000) + 1e-20));
+            mod[k] = EnvMod(b.pcm, f0 + 48000, f0 + 96000).depth;
+            b.Done();
+        }
+        double dMt = Db(rms[1]) - Db(rms[0]), dKb = Db(rms[2]) - Db(rms[0]), dLo = 10 * std::log10((lo[2] + 1e-20) / (lo[0] + 1e-20));
+        bool ok = dMt > 0.2 && dMt < 3 && dKb > 3 && dLo > 6 && hf[2] < hf[0] + 1.0 && mod[1] < mod[0] + 0.03;
+        printf("  body rumble (40 m/s): Mountain-like road vibration %+.1f dB, kerb-like %+.1f dB (25-120 Hz band %+.1f dB), >2 kHz share %.0f vs %.0f dB, envelope modulation %.3f vs %.3f -> %s\n",
+               dMt, dKb, dLo, hf[2], hf[0], mod[1], mod[0], ok ? "PASS" : "FAIL");
+    }
     printf("  wind/road vs speed (ambient bus, asphalt, no slip):\n");
     for (double v : {10.0, 30.0, 50.0, 70.0, 80.0}) {
         Bus b; b.Init(0, 0, 1);
@@ -1104,6 +1122,68 @@ static double PeakFine(const std::vector<float>& pcm, size_t f0, int n, double l
     FFT(a); Spec s; s.df = (double)FS / N; s.p.resize(N / 2); for (int i = 0; i < N / 2; i++) s.p[i] = std::norm(a[i]);
     return PeakHz(s, lo, hi);
 }
+// Skid to a stop with the real car physics (ABS on: it hands over to a lock in the last metres, as in the
+// game; then ABS off: locked from the start). The squeal must not sweep in pitch as it dies away (the old
+// "toy" slide at the very end): pitch of every 85 ms window where the squeal is within 20 dB of its peak,
+// spread over the whole stop and over the last second; and it must fade out (last 100 ms well down).
+static void SkidStopChecks() {
+    printf("\n== Tyres: skid to a stop (real car physics, tyre bus) ==\n");
+    int fails = 0;
+    for (int abs : {4, 0}) {
+        Car c; c.Init(CarParams(), nullptr); c.Reset({0, 0, 0}, 0); c.SetTyreTemps(85); c.SetAssists(abs, 4);
+        CarInput in; AudioFrame fr; int hold = 0;
+        for (int i = 0; i < 20000 && Dot(c.vel, c.Fwd()) * 3.6 < 75; i++) {   // up to 75 km/h, no audio
+            in.throttle = 1; in.shiftUp = false;
+            if (hold > 0) hold--; else if (c.tel.rpm > 7000 && c.gear < 3) { in.shiftUp = true; hold = 150; }
+            in.steer = Clamp(-c.angVel.y * 0.5, -0.1, 0.1); c.Step(in, DT);
+        }
+        Bus b; b.Init(0, 1, 0);
+        std::vector<float> kmh;
+        double tStop = -1;
+        for (int i = 0; i < 9000; i++) {
+            in.throttle = 0; in.brake = 1; in.shiftUp = false; in.steer = Clamp(-c.angVel.y * 0.5, -0.1, 0.1);
+            c.Step(in, DT);
+            AudioFrameFromCar(c, 0, fr); b.Render(fr, SPT);
+            double v = c.tel.speed * 3.6; kmh.push_back((float)v);
+            if (tStop < 0 && v < 0.5) tStop = i * DT;
+            if (tStop >= 0 && i * DT > tStop + 0.6) break;
+        }
+        const int W = 4096, H = 2048; const size_t nF = b.pcm.size() / 2;
+        std::vector<double> lev, pit, tw, all;
+        for (size_t f0 = 0; f0 + W <= nF; f0 += H) {
+            // tonal squeal only: the 600-1500 Hz peak must stand well above the band around it (scrub is noise)
+            Spec sp = Spectrum(b.pcm, f0, W); double pk = 0, mean = 0; int nb = 0;
+            for (size_t q = 0; q < sp.p.size(); q++) { double f = q * sp.df; if (f < 500 || f > 2000) continue; mean += sp.p[q]; nb++; if (f >= 600 && f <= 1500) pk = std::max(pk, sp.p[q]); }
+            mean /= std::max(1, nb);
+            bool tonal = pk > 12 * mean;
+            lev.push_back(tonal ? Db(Rms(b.pcm, f0, f0 + W)) : -200); all.push_back(Db(Rms(b.pcm, f0, f0 + W)));
+            pit.push_back(PeakFine(b.pcm, f0, W, 600, 1500)); tw.push_back((f0 + W / 2) / (double)FS);
+            if (getenv("SKIDDBG")) printf("    t %.3f v %5.1f km/h level %6.1f tonal %d pitch %.0f\n", tw.back(), (double)kmh[std::min(kmh.size() - 1, (size_t)(tw.back() * 1000))], all.back(), (int)tonal, pit.back());
+        }
+        double lmax = -200, amax = -200; for (size_t k = 0; k < lev.size(); k++) { lmax = std::max(lmax, lev[k]); amax = std::max(amax, all[k]); }
+        double pMin = 1e9, pMax = 0; int nA = 0; std::vector<double> all2, end2; double tLast = -1;
+        for (size_t k = 0; k < lev.size(); k++) {
+            if (lev[k] < lmax - 20 || tw[k] > tStop) continue;
+            nA++; pMin = std::min(pMin, pit[k]); pMax = std::max(pMax, pit[k]); all2.push_back(pit[k]); tLast = tw[k];
+        }
+        for (size_t k = 0; k < lev.size(); k++) if (lev[k] >= lmax - 20 && tw[k] <= tStop && tw[k] > tLast - 0.5) end2.push_back(pit[k]);
+        auto med = [](std::vector<double> v) { if (v.empty()) return 0.0; std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+        const double mAll = med(all2), mEnd = med(end2), drift = mAll > 0 ? (mEnd / mAll - 1) * 100 : 0;
+        double tail = Db(Rms(b.pcm, (size_t)std::max(0.0, (tStop - 0.1) * FS), (size_t)(tStop * FS))) - amax;   // vs the loudest window
+        // pitch may differ between the front (950 Hz) and rear (890 Hz) voices, but the end of the squeal must
+        // sit where the squeal was (no slide as it dies), and the stop must fade out. No squeal at all
+        // (ABS holding the tyres under the limit) passes the pitch part trivially.
+        double spread = nA ? (pMax / pMin - 1) * 100 : 0;
+        bool ok = (nA < 3 || (spread < 12 && std::fabs(drift) < 4)) && tail < -10;
+        fails += !ok;
+        printf("  ABS %s: stop from %.0f km/h in %.2f s; squeal heard in %d windows, pitch %.0f-%.0f Hz (spread %.1f%%), median %.0f Hz, last 0.5 s of it %.0f Hz (drift %+.1f%%); last 100 ms before the stop %.1f dB vs the loudest (%.1f dBFS) -> %s\n",
+               abs ? "on " : "off", kmh.empty() ? 0.0 : kmh[0], tStop, nA, nA ? pMin : 0.0, pMax, spread, mAll, mEnd, drift, tail, amax,
+               ok ? "PASS (no pitch sweep, fades out)" : "FAIL");
+        b.Done();
+    }
+    printf("  skid-stop checks: %s\n", fails ? "FAIL" : "PASS");
+}
+
 // Raw grains.bin reader (for the source-texture reference only; the synth has its own loader).
 struct RawGrains { int per = 0; float K = 0, scale = 0; std::vector<int16_t> pool; struct G { uint32_t off, len; float rpm; uint8_t st; }; std::vector<G> g; };
 static bool ReadRawGrains(const std::string& p, RawGrains& r) {
@@ -1278,6 +1358,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "-noise")) { NoiseChecks(); RealSetChecks(); return 0; }
         if (!strcmp(argv[i], "-wind")) { WindChecks(); return 0; }
         if (!strcmp(argv[i], "-eq")) { EqChecks(); return 0; }
+        if (!strcmp(argv[i], "-skid")) { SkidStopChecks(); return 0; }
         if (!strcmp(argv[i], "-granular")) { GranularChecks(true); return 0; }   // + writes the preview WAVs
         if (!strcmp(argv[i], "-wav") && i + 1 < argc) wav = argv[++i];
     }
@@ -1321,6 +1402,7 @@ int main(int argc, char** argv) {
     EngineOrders(S);
     S.eng.Done();
     TyreChecks();
+    SkidStopChecks();
     AmbientChecks();
     WindChecks();
     Robustness();

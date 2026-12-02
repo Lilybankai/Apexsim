@@ -64,6 +64,9 @@ struct AudioFrame {
     float roadRough[4] = {1, 1, 1, 1}; // texture roughness 0.5..1.8 (old patched surface > fresh asphalt)
     int   seamHits[4] = {};           // increments when the wheel rolls over a paving joint (thump)
     float seamDepth[4] = {};          // 0..1 how deep the last joint was
+    // ---- body rumble (structure-borne road vibration, filled by AudioFrameFromCar) ----
+    float bodyVib = 0;                // m/s^2 RMS (~50 ms) of the 15-120 Hz part of the four suspension forces / car mass
+    float vibHp1 = 0, vibHp2 = 0, vibPrev = 0, vibE = 0;   // its filter state (persistent frame)
 };
 
 // Offline diagnostics (tests): counted since the last reset.

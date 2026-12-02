@@ -36,6 +36,14 @@ struct Wheel {
     double gripMul = 1, roadRough = 1, seamDepth = 0; int roadType = 0, seamHits = 0; bool onSeam = false;
     double pen = 0;
     bool contact = false;
+    // transient tyre state: relaxation-length scale from the last tyre evaluation (1 = parameter value), the
+    // lengths the deflection states were last integrated with, carcass stiffness factor (thermal model)
+    double relax = 1, sigX = 0, sigY = 0, stiff = 1;
+    // tyre envelope over bumps: longitudinal slope of the road under the contact patch (micro-bumps, joints,
+    // kerb ridges and edges, beyond the smooth track normal) and the force it produces at the hub (N, + fwd)
+    double slopeX = 0, fxBump = 0, stopF = 0;
+    // tick averages of the 4 kHz substeps (the 1 kHz FFB / camera / audio read these: no aliasing)
+    double penAvg = 0, fzAvg = 0, fsAvg = 0, penAcc = 0, fzAcc = 0, fsAcc = 0;
 };
 
 struct CarTelemetry {
