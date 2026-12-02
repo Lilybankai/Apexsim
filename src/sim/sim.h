@@ -7,6 +7,7 @@
 #include "../physics/car.h"
 #include "../app/settings.h"
 #include "autopilot.h"
+#include "assist.h"
 #include "../audio/audio.h"
 
 struct RenderState {
@@ -25,6 +26,13 @@ struct SimStatus {
     InputFrame in;
     double loopHz = 0, physMs = 0;
     double lapTime = 0, lastLap = 0, bestLap = 0; int laps = 0; bool lapValid = true;
+    // lap experience: bestLap = session best (valid laps); pbLap = personal best on this track (saved to disk)
+    double pbLap = 0; bool lastLapValid = true; int cuts = 0;   // cuts: track-limit violations this session
+    double delta = 0; bool haveDelta = false;                   // live delta to the personal best (s, + = slower)
+    double offTrackT = 0;                                       // > 0: all four wheels are beyond the track limits now
+    bool newPb = false;                                         // the last lap set a personal best
+    double steerLimit = 1;                                      // keyboard/gamepad: speed-dependent lock limit (fraction)
+    bool autoShiftOn = false;
     double trackS = 0, trackT = 0;
     double predictedLap = 0;    // autopilot speed-profile lap estimate (s)
     double predictedFullLap = 0; // the same at full measured grip (no driver margin)
@@ -34,7 +42,8 @@ struct SimStatus {
     int absLevel = 0, tcLevel = 0;
     bool paused = false;
     std::string ffbDevice;
-    bool haveFfb = false;
+    bool haveFfb = false;       // a force-feedback wheel is connected
+    int ffbState = 0;           // 0 none, 1 active, 2 busy (another program holds it: retrying), 3 passive (test mode)
     // per-wheel debug
     double fz[4] = {}, slipAngle[4] = {}, slipRatio[4] = {}, rho[4] = {}, travelMm[4] = {}, camber[4] = {};
     double tempSurf[4] = {}, tempCore[4] = {}, pressure[4] = {}, gripT[4] = {};
@@ -54,7 +63,13 @@ public:
     RenderState Sample();
 
     void SetAudio(Audio* a) { audio_ = a; }   // call before Start; frames are pushed every tick
+    // Personal-best file for this track (time + delta trace); call before Start. Empty = none.
+    void SetBestFile(const std::string& path) { bestFile_ = path; }
+    void SetPassiveInput(bool p) { passiveInput_ = p; }   // test runs: share devices, no force effects (before Start)
     void ResetCar() { resetReq_ = true; }
+    void RestartSession() { restartReq_ = true; }   // back to the grid, clear the session's laps
+    // Start position for inspection runs (-at <s>): distance along the track (m), < 0 = the grid. Call before Start.
+    void SetStartS(double s) { startS_ = s; }
     void SetAutodrive(bool a) { autodrive_ = a; }
     bool Autodrive() const { return autodrive_; }
     void SetPaused(bool p) { paused_ = p; }
@@ -83,7 +98,10 @@ private:
     HWND hwnd_ = nullptr;
     const Track* track_ = nullptr;
     std::thread th_;
-    std::atomic<bool> run_{false}, resetReq_{false}, paused_{false}, pulseReq_{false}, calibReq_{false}, rescanReq_{false};
+    std::atomic<bool> run_{false}, resetReq_{false}, paused_{false}, pulseReq_{false}, calibReq_{false}, rescanReq_{false}, restartReq_{false};
+    std::string bestFile_;
+    double startS_ = -1; bool passiveInput_ = false;
+    VirtualSteer vsteer_; AutoShifter ashift_;
     std::atomic<int> calibResult_{0};
     std::atomic<Input::Detect> detecting_{Input::Detect::None};
     Input::Detect detectReq_ = Input::Detect::None;

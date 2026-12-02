@@ -141,9 +141,25 @@ float3 Shade(Surface s, float3 wp, float3 V, float2 svpos, bool interior) {
         col += s.albedo * s.transl * sunColor.rgb * sh * (0.08 + 0.5 * fwd) * saturate(1 - dot(N, L) * 0.5);
     }
     // ambient: sky + ground bounce irradiance (from the sky LUT), occluded
-    float occ = s.ao * (interior ? 0.28 : 1.0);
+    // (the baked vertex AO already contains the cabin's own occlusion: the extra interior factor is mild)
+    // interior adaptation: with a low sun the sky (and so all indirect light) is dim; the driver's eyes adapt
+    // to the cabin somewhat, so its indirect light is lifted (up to 1.8x, plus a warm fill floor below) (1x at midday)
+    float adapt = interior ? lerp(1.8, 1.0, saturate(sunDir.y / 0.6)) : 1.0;
+    float occ = s.ao * (interior ? 0.40 * adapt : 1.0);
     float3 irr = Irradiance(N);
     col += (1 - s.metal) * s.albedo / PI * irr * occ;
+    if (interior) {
+        // cabin fill: sky through the glasshouse from above/front + light bounced into the cabin off the sunlit
+        // bonnet, road and dash top (stronger for a low sun shining into the car). Keeps the interior readable
+        // at golden hour while it stays well below the outside.
+        float3 skyDown = Irradiance(float3(0, -1, 0));
+        float3 fill = Irradiance(float3(0, 1, 0)) * 0.10 + skyDown * 0.55 + sunColor.rgb * (0.025 + 0.035 * saturate(1 - sunDir.y * 2));
+        // low sun: a warm fill floor (eye adaptation to the dim cabin; zero at midday), relative to the sun constant
+        float lowSun = 1 - saturate(sunDir.y / 0.6);
+        fill += sunDir.w * 0.20 * lowSun * float3(1.0, 0.86, 0.72);
+        // inter-reflected light reaches the occluded corners too: only partly scaled by the (sky) AO
+        col += (1 - s.metal) * s.albedo / PI * fill * (0.45 + 0.55 * s.ao) * adapt;
+    }
     // specular ambient: sky LUT mips by roughness, horizon + interior occlusion
     float3 R = reflect(-V, N);
     float horizon = saturate(1 + 1.2 * dot(R, s.Ng)); horizon *= horizon;
@@ -151,22 +167,47 @@ float3 Shade(Surface s, float3 wp, float3 V, float2 svpos, bool interior) {
     float3 env = SkyRadiance(R, s.rough * 6.0) * EnvBRDFApprox(F0, s.rough, NoV) * s.spec * specOcc;
     if (s.coat > 0) {
         float Fc = 0.04 + 0.96 * pow(1 - NoV, 5);
-        env = env * (1 - Fc * s.coat) + SkyRadiance(R, 0.4) * Fc * s.coat * horizon * (interior ? 0.25 : 1.0);
+        float3 envC = SkyRadiance(R, 0.4);
+        // the world around the horizon (trees, walls, hills) is much darker than the sky: a darker band in the
+        // clear coat gives the bonnet its curvature shading instead of one bright reflected horizon
+        float band = smoothstep(-0.06, 0.02, R.y) * (1 - smoothstep(0.08, 0.24, R.y));
+        float3 world = Irradiance(float3(0, 1, 0)) * groundAlbedo.rgb * 0.9;
+        envC = lerp(envC, envC * 0.15 + world, band * 0.85);
+        env = env * (1 - Fc * s.coat) + envC * Fc * s.coat * horizon * (interior ? 0.25 : 1.0);
     }
     col += env + s.emissive;
     return col;
 }
 
 // Aerial perspective: Rayleigh + height-falloff haze extinction, in-scatter from the sky LUT near the horizon.
-float3 ApplyFog(float3 col, float3 wp, float3 eye) {
+// transmittance T and in-scattered light ins (col' = col * T + ins); smooth over a triangle, so the lit
+// vertex shader evaluates it per vertex
+void FogTerms(float3 wp, float3 eye, out float3 T, out float3 ins) {
     float3 d = wp - eye;
     float dist = length(d);
-    if (dist < 1) return col;
+    T = 1; ins = 0;
+    if (dist < 1) return;
     float3 dir = d / dist;
     float hAvg = max(0, (wp.y + eye.y) * 0.5 + 40);
     float3 ext = float3(5.8e-6, 13.5e-6, 33.1e-6) * 0.93 + fog.x * exp(-hAvg / fog.z);
-    float3 T = exp(-ext * dist);
-    float3 ins = SkyRadiance(normalize(float3(dir.x, max(dir.y, 0.035), dir.z)), 1.5);
-    return col * T + ins * (1 - T);
+    T = exp(-ext * dist);
+    ins = SkyRadiance(normalize(float3(dir.x, max(dir.y, 0.035), dir.z)), 1.5) * (1 - T);
+}
+float3 ApplyFog(float3 col, float3 wp, float3 eye) {
+    float3 T, ins; FogTerms(wp, eye, T, ins);
+    return col * T + ins;
+}
+
+// Distant foliage / impostors: sun (shadowed) + leaf translucency + sky ambient. No specular: a rough leaf
+// mass 50 m+ away shows none, and this saves the GGX and environment lookups on the biggest pixel load.
+float3 ShadeFoliageLite(Surface s, float3 wp, float3 V, float2 svpos) {
+    float3 L = sunDir.xyz;
+    float sh = SunShadow(wp, s.Ng, IGN(svpos), true) * CloudShadow(wp);
+    float NoL = saturate(dot(s.N, L));
+    float3 col = s.albedo / PI * NoL * sunColor.rgb * sh;
+    float fwd = pow(saturate(dot(-V, L)), 4);
+    col += s.albedo * s.transl * sunColor.rgb * sh * (0.08 + 0.5 * fwd) * saturate(1 - dot(s.N, L) * 0.5);
+    col += s.albedo / PI * Irradiance(s.N) * s.ao;
+    return col + s.emissive;
 }
 #endif

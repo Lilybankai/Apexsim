@@ -80,6 +80,7 @@ struct Quality {
     int cockpitShadowRes = 2048;
     int mirrorW = 512, mirrorH = 176; int mirrorEvery = 1; float mirrorDist = 350;
     float vegDensity = 1, vegDist = 1600, grassDist = 55;
+    float vegLod0 = 30, vegLod1 = 100, vegImp = 200;   // tree LOD switch distances (m): full mesh, reduced mesh, 3D billboard -> flat impostor
     float resScale = 1; bool dynRes = false; float dynTargetFps = 120;
     int aniso = 8; bool bloom = true; bool cloudShadows = true;
     static Quality Preset(int p);
@@ -123,6 +124,8 @@ public:
     void BindBackBuffer();                // for ImGui
     void Present(bool vsync);
     bool SaveScreenshot(const std::wstring& pngPath); // final image -> PNG (call before Present)
+    // mirror atlas (3 slots: rear camera, left, right) -> PNG; stats[slot][0 lower half, 1 upper half] = fraction of ground-like pixels
+    bool SaveMirrorAtlas(const std::wstring& pngPath, float stats[3][2]);
     bool ReloadShaders();
     std::string LastError() const { return err_; }
     double GpuMs() const { return gpu_.total; }
@@ -130,11 +133,18 @@ public:
     int DrawCalls() const { return drawCalls_; }
     float ResScale() const { return resScale_; }
     bool Offscreen() const { return offscreen_; }
+    // device removed / reset (driver crash, GPU change): the caller rebuilds the renderer and the scene
+    bool DeviceLost() const { return deviceLost_; }
+    void SimulateDeviceLost() { deviceLost_ = true; }
+    const std::string& AdapterName() const { return adapter_; }
+    size_t AdapterVramMB() const { return vramMB_; }
 
     // Live display atlas (dash + steering wheel screens): render into it each frame (e.g. ImGui draw lists).
     ID3D11RenderTargetView* DisplayRTV() { return dispRtv_; }
-    int DisplayW() const { return 1024; }
-    int DisplayH() const { return 512; }
+    static const int kDispW = 2048, kDispH = 1024;   // 2x the logical 1024x512 layout: sharp text on 1440p triples
+    int DisplayW() const { return kDispW; }
+    int DisplayH() const { return kDispH; }
+    void GenerateDisplayMips() { if (dispSrv_) ctx_->GenerateMips(dispSrv_); }
 
     // per-draw constants (matches cbuffer Obj in common.hlsli); padded to 256 bytes for constant buffer offsets
     struct CbObjGpu { M4 world; F4 color, params, params2; uint32_t drawInfo[4]; F4 matP; };
@@ -217,7 +227,7 @@ private:
     ID3D11DepthStencilState* dsLess_ = nullptr; ID3D11DepthStencilState* dsOff_ = nullptr; ID3D11DepthStencilState* dsSky_ = nullptr;
     ID3D11DepthStencilState* dsNoWrite_ = nullptr; ID3D11DepthStencilState* dsShadow_ = nullptr;
     ID3D11SamplerState* sampWrap_ = nullptr; ID3D11SamplerState* sampClamp_ = nullptr; ID3D11SamplerState* sampCmp_ = nullptr;
-    ID3D11SamplerState* sampPoint_ = nullptr; ID3D11SamplerState* sampSky_ = nullptr;
+    ID3D11SamplerState* sampPoint_ = nullptr; ID3D11SamplerState* sampSky_ = nullptr; ID3D11SamplerState* sampAniClamp_ = nullptr;
     ID3D11BlendState* blendOff_ = nullptr; ID3D11BlendState* blendA2C_ = nullptr; ID3D11BlendState* blendPremul_ = nullptr; ID3D11BlendState* blendAdd_ = nullptr;
     // GPU timing
     static const int kTq = 5, kTs = 7;
@@ -238,4 +248,7 @@ private:
     struct PendingInst { int set; InstLod lods[4]; int n; };
     std::vector<PendingInst> pendingInst_;
     std::string err_;
+    bool deviceLost_ = false; std::string adapter_; size_t vramMB_ = 0;
+    uint64_t shaderHash_ = 0;
+    bool gpuSample_ = false; double dynEma_ = 0; int dynHold_ = 0;   // dynamic resolution controller
 };

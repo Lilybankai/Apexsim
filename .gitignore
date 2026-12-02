@@ -14,3 +14,8 @@ tools/textures/bin/
 build_audio/
 build_cockpit/
 build_veg/
+dist/
+shadercache/
+apexsim.log
+personal_best_*.txt
+data/cars/*/model/

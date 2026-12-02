@@ -26,7 +26,23 @@ void TransformVertex(VSIn i, uint inst, uint vi, out float3 wp, out float3 n, ou
     uint k = (drawInfo.z + inst) * 2;
     float4 a = instBuf[k], b = instBuf[k + 1];
     float s = a.w;
-    instOut = float4(b.y, b.z, 1, b.w);
+    instOut = float4(b.y, b.z, 1, 1);
+    // Per-instance LOD range (matP: x near edge, y far edge, z / w crossfade width at the near / far edge; w = 0: no LOD logic). Instances
+    // outside the range collapse to a point (degenerate triangles); inside the crossfade band the pixel shader
+    // dithers complementary coverage (instOut.z = fade-out toward the far edge, w = fade-in from the near edge).
+    // Shadow views switch hard at the edges (one caster per tree).
+    if (matP.w > 0) {
+        float d = length(a.xz - eyeMain.xz);
+        bool keep;
+        if (views[vi].info.x > 0.5) keep = d >= matP.x && d < matP.y;
+        else {
+            float vFar = saturate((matP.y + matP.w * 0.5 - d) / matP.w);
+            float vNear = matP.z > 0 ? saturate((d - (matP.x - matP.z * 0.5)) / matP.z) : 1;
+            instOut.z = vFar; instOut.w = vNear;
+            keep = vFar > 0 && vNear > 0;
+        }
+        if (!keep) { wp = a.xyz; n = float3(0, 1, 0); return; }
+    }
     if (mode == 2) {
         // cylindrical billboard: faces the eye (consistent across all screens), or the light in shadow views
         float3 rgt = views[vi].info.x > 0.5 ? views[vi].right.xyz : cross(float3(0, 1, 0), a.xyz - views[vi].eye.xyz);

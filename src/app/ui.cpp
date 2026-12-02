@@ -6,6 +6,9 @@
 
 static ImFont* gFontUi = nullptr; static ImFont* gFontBig = nullptr; static ImFont* gFontMid = nullptr;
 
+ImFont* UiFontBig() { return gFontBig; }
+ImFont* UiFontMid() { return gFontMid; }
+
 void UiInitFonts() {
     ImGuiIO& io = ImGui::GetIO();
     const char* seg = "C:\\Windows\\Fonts\\segoeui.ttf";
@@ -18,6 +21,11 @@ void UiInitFonts() {
         const char* bold = g ? segb : seg; if (g) fclose(g);
         gFontMid = io.Fonts->AddFontFromFileTTF(bold, 30.0f);
         gFontBig = io.Fonts->AddFontFromFileTTF(bold, 72.0f);
+        // car display fonts (indices 3..5, used by displays.cpp on the 2x atlas): semibold, baked at ~2x their use
+        static const ImWchar bigRange[] = {0x20, 0x5A, 0};   // digits, capitals, a little punctuation
+        io.Fonts->AddFontFromFileTTF(bold, 40.0f);
+        io.Fonts->AddFontFromFileTTF(bold, 100.0f);
+        io.Fonts->AddFontFromFileTTF(bold, 200.0f, nullptr, bigRange);
     } else {
         gFontUi = io.Fonts->AddFontDefault();
     }
@@ -38,42 +46,82 @@ static void FmtTime(char* b, size_t n, double t) {
 
 void UiDrawHud(UiContext& c, const SimStatus& st) {
     const CarTelemetry& t = st.tel;
-    ImGui::SetNextWindowPos(ImVec2(c.centerX + c.centerW * 0.5f, c.height - 18), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
-    ImGui::SetNextWindowBgAlpha(0.45f);
-    ImGui::Begin("##hud", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
-    // rpm bar with shift lights
-    double frac = Clamp(t.rpm / 7400.0, 0.0, 1.0);
-    ImVec4 col = frac > 0.97 ? ImVec4(1, 0.15f, 0.15f, 1) : (frac > 0.92 ? ImVec4(1, 0.65f, 0.1f, 1) : ImVec4(0.3f, 0.75f, 1, 1));
-    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, col);
-    ImGui::ProgressBar((float)frac, ImVec2(420, 10), "");
-    ImGui::PopStyleColor();
-    if (gFontBig) ImGui::PushFont(gFontBig);
-    char g[8]; snprintf(g, sizeof g, "%s", t.gear < 0 ? "R" : (t.gear == 0 ? "N" : std::to_string(t.gear).c_str()));
-    ImGui::Text("%s", g);
-    if (gFontBig) ImGui::PopFont();
-    ImGui::SameLine(110);
-    ImGui::BeginGroup();
-    if (gFontMid) ImGui::PushFont(gFontMid);
-    ImGui::Text("%3.0f km/h", t.speed * 3.6);
-    if (gFontMid) ImGui::PopFont();
-    char cur[32], last[32], best[32];
-    FmtTime(cur, sizeof cur, st.lapTime); FmtTime(last, sizeof last, st.lastLap); FmtTime(best, sizeof best, st.bestLap);
-    ImGui::Text("Lap %s   Last %s   Best %s", cur, last, best);
-    ImGui::TextColored(t.absActive ? ImVec4(1, 0.8f, 0.2f, 1) : ImVec4(0.7f, 0.7f, 0.7f, 1), "ABS %d", st.absLevel);
-    ImGui::SameLine();
-    ImGui::TextColored(t.tcActive ? ImVec4(0.3f, 1, 0.4f, 1) : ImVec4(0.7f, 0.7f, 0.7f, 1), "  TC %d", st.tcLevel);
-    ImGui::SameLine();
-    ImGui::TextColored(ImVec4(0.6f, 0.6f, 0.6f, 1), "   %.0f rpm", t.rpm);
-    if (st.paused) { ImGui::SameLine(); ImGui::TextColored(ImVec4(1, 1, 0, 1), "  PAUSED"); }
-    ImGui::EndGroup();
-    ImGui::End();
-
-    if (!c.showPanels) {
+    const ImGuiWindowFlags fl = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
+                                ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings;
+    // transient notices (shown even with the HUD off): track limits, new personal best
+    static int lastCuts = 0, lastLaps = 0; static double cutT = -100, pbT = -100, invT = -100;
+    double now = ImGui::GetTime();
+    if (st.cuts > lastCuts) cutT = now;
+    if (st.laps > lastLaps) { if (st.newPb) pbT = now; else if (!st.lastLapValid) invT = now; }
+    lastCuts = st.cuts; lastLaps = st.laps;
+    static int lastFfb = 0; static double ffbOkT = -100;
+    if (st.ffbState == 1 && lastFfb == 2) ffbOkT = now;
+    lastFfb = st.ffbState;
+    if (!c.menuOpen && (st.ffbState == 2 || now - ffbOkT < 3.0)) {
+        ImGui::SetNextWindowPos(ImVec2(c.centerX + c.centerW * 0.5f, 10), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+        ImGui::SetNextWindowBgAlpha(0.5f);
+        ImGui::Begin("##ffbnote", nullptr, fl);
+        if (st.ffbState == 2) ImGui::TextColored(ImVec4(1, 0.7f, 0.2f, 1), "FFB: wheel busy (another program has it) - retrying");
+        else ImGui::TextColored(ImVec4(0.4f, 1, 0.5f, 1), "FFB active");
+        ImGui::End();
+    }
+    const char* notice = nullptr; ImVec4 ncol(1, 0.75f, 0.2f, 1);
+    if (now - cutT < 3.0) notice = "TRACK LIMITS  -  lap invalid";
+    else if (now - pbT < 4.0) { notice = "NEW PERSONAL BEST"; ncol = ImVec4(0.75f, 0.45f, 1, 1); }
+    else if (now - invT < 3.0) notice = "Lap not counted (invalid)";
+    if (notice && !c.menuOpen) {
+        ImGui::SetNextWindowPos(ImVec2(c.centerX + c.centerW * 0.5f, c.height * 0.16f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowBgAlpha(0.55f);
+        ImGui::Begin("##notice", nullptr, fl);
+        if (gFontMid) ImGui::PushFont(gFontMid);
+        ImGui::TextColored(ncol, "%s", notice);
+        if (gFontMid) ImGui::PopFont();
+        ImGui::End();
+    }
+    if (c.hudOn && !c.menuOpen) {
+        // bottom right of the centre screen: clear of the dash display and wheel (also when the virtual dash raises them)
+        ImGui::SetNextWindowPos(ImVec2(c.centerX + c.centerW - 24, c.height - 18), ImGuiCond_Always, ImVec2(1.0f, 1.0f));
+        ImGui::SetNextWindowBgAlpha(0.40f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 8));
+        ImGui::Begin("##hud", nullptr, fl);
+        double frac = Clamp(t.rpm / 7400.0, 0.0, 1.0);
+        ImVec4 col = frac > 0.97 ? ImVec4(1, 0.15f, 0.15f, 1) : (frac > 0.92 ? ImVec4(1, 0.65f, 0.1f, 1) : ImVec4(0.3f, 0.75f, 1, 1));
+        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, col);
+        ImGui::ProgressBar((float)frac, ImVec2(380, 6), "");
+        ImGui::PopStyleColor();
+        if (gFontBig) { ImGui::PushFont(gFontBig); ImGui::SetWindowFontScale(0.75f); }
+        char g[8]; snprintf(g, sizeof g, "%s", t.gear < 0 ? "R" : (t.gear == 0 ? "N" : std::to_string(t.gear).c_str()));
+        ImGui::Text("%s", g);
+        if (gFontBig) { ImGui::SetWindowFontScale(1.0f); ImGui::PopFont(); }
+        ImGui::SameLine(80);
+        ImGui::BeginGroup();
+        if (gFontMid) ImGui::PushFont(gFontMid);
+        ImGui::Text("%3.0f", t.speed * 3.6); ImGui::SameLine(); ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1), "km/h");
+        if (c.hudDelta && st.haveDelta) {
+            ImGui::SameLine(210);
+            ImGui::TextColored(st.delta <= 0 ? ImVec4(0.35f, 1, 0.45f, 1) : ImVec4(1, 0.35f, 0.3f, 1), "%+.2f", st.delta);
+        }
+        if (gFontMid) ImGui::PopFont();
+        char cur[32], best[32];
+        FmtTime(cur, sizeof cur, st.lapTime); FmtTime(best, sizeof best, st.pbLap > 0 ? st.pbLap : st.bestLap);
+        ImGui::Text("Lap %s", cur);
+        if (!st.lapValid) { ImGui::SameLine(); ImGui::TextColored(ImVec4(1, 0.6f, 0.2f, 1), "INVALID"); }
+        ImGui::SameLine(); ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1), "  Best %s", best);
+        ImGui::TextColored(t.absActive ? ImVec4(1, 0.8f, 0.2f, 1) : ImVec4(0.6f, 0.6f, 0.6f, 1), "ABS %d", st.absLevel);
+        ImGui::SameLine();
+        ImGui::TextColored(t.tcActive ? ImVec4(0.3f, 1, 0.4f, 1) : ImVec4(0.6f, 0.6f, 0.6f, 1), " TC %d", st.tcLevel);
+        if (st.paused) { ImGui::SameLine(); ImGui::TextColored(ImVec4(1, 1, 0, 1), "  PAUSED"); }
+        ImGui::EndGroup();
+        ImGui::End();
+        ImGui::PopStyleVar();
+    }
+    // key hint: while paused (not in the menu), for the first seconds of a session, or with the dev panels open
+    if (!c.menuOpen && (st.paused || now < c.hintUntil || c.showPanels)) {
         ImGui::SetNextWindowPos(ImVec2(c.centerX + 12, 12));
         ImGui::SetNextWindowBgAlpha(0.3f);
-        ImGui::Begin("##hint", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs);
-        ImGui::TextColored(ImVec4(0.8f, 0.8f, 0.8f, 0.8f), "F1 menu   F5 reset car   P pause   %.0f fps", c.fps);
-        if (!st.in.haveWheel) ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "No wheel bound: arrows/WASD or gamepad. Q/E shift. F1 > Controls to bind.");
+        ImGui::Begin("##hint", nullptr, fl);
+        ImGui::TextColored(ImVec4(0.85f, 0.85f, 0.85f, 0.85f), "Esc menu   F5 back to grid   P pause   F1 dev panels   %.0f fps", c.fps);
+        if (!st.in.haveWheel) ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "No wheel: W/A/S/D or arrows, Q/E shift, or a gamepad. Esc > Controls to bind a wheel.");
         ImGui::End();
     }
 }

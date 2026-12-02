@@ -2,6 +2,7 @@
 #include "../platform/input.h"
 #include "../ffb/ffb.h"
 #include "../audio/audio.h"
+#include "../sim/assist.h"
 
 struct DisplaySettings {
     int mode = 0;               // 0 auto (triple if aspect >= 4), 1 single, 2 triple
@@ -13,7 +14,11 @@ struct DisplaySettings {
     bool vsync = true;
     int msaa = 4;
     bool fullscreen = true;
-    double seatX = 0, seatY = 0, seatZ = 0; // cm offsets of the eye point
+    // cm offsets of the eye point. Default = the user's own GT3 seating on the M4 build (2026-12-02):
+    // 13.6 cm lower and 1 cm back from the modelled eye point; reads like a real low GT3 seat.
+    double seatX = 0, seatY = -13.6, seatZ = -1;
+    // door mirrors: auto-aimed for the eye point; trims (deg) on top: + yaw = outward, + pitch = up
+    double mirrorYawL = 0, mirrorPitchL = 0, mirrorYawR = 0, mirrorPitchR = 0;
     double headMotion = 0.5;    // G-driven head movement (0 off)
     double camShake = 0.5;      // high-frequency camera vibration from road/kerbs/engine (0 off, 1 = strong)
     double exposure = 1.0;
@@ -25,6 +30,14 @@ struct DisplaySettings {
     int timeOfDay = 1;          // 0 morning, 1 midday, 2 golden hour
     double cloudCover = 0.4;
     double haze = 1.0;
+    double fpsTarget = 120;     // frame-rate goal chosen in the setup (graphics preset pick + dynamic resolution target)
+    // cockpit view aids (many sims offer these: at the true FOV the dash and wheel sit below a single screen)
+    int virtualDash = -1;       // -1 auto (on for a single screen, off for triples), 0 off, 1 on
+    double virtualDashCm = 7;   // how far the dash display + steering wheel are raised into view (cm)
+    int hud = -1;               // minimal HUD (gear / speed / lap / delta): -1 auto (on single, off triple), 0 off, 1 on
+    bool hudDelta = true;       // HUD shows the live delta to the best lap
+    bool VirtualDashOn(bool triple) const { return virtualDash < 0 ? !triple : virtualDash == 1; }
+    bool HudOn(bool triple) const { return hud < 0 ? !triple : hud == 1; }
 };
 
 struct AppSettings {
@@ -32,8 +45,12 @@ struct AppSettings {
     ControlsConfig ctl;
     FfbSettings ffb;
     AudioSettings audio;
+    DriveAssists assist;
     int absLevel = 4, tcLevel = 4;
     double brakeBias = 0.57;
+    int setupDone = 0;          // first-run setup wizard completed (version)
     void Load();
     void Save() const;
+    bool loaded = false;        // an apexsim.ini existed
+    bool readOnly = false;      // test runs: never write apexsim.ini
 };

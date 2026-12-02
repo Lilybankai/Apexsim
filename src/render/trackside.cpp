@@ -70,7 +70,20 @@ void Panel(MeshCPU& m, V3 a, V3 b, double ya0, double ya1, double yb0, double yb
 // seven-segment numeral (plain geometry, no font): o = lower-left on the board face, X right, Y up, Z out
 void Digit(MeshCPU& m, int d, V3 o, V3 X, V3 Y, V3 Z, double w, double h, uint32_t col) {
     static const char* segs[10] = {"abcdef", "bc", "abged", "abcdg", "bcfg", "acdfg", "acdefg", "abc", "abcdefg", "abcdfg"};
-    double t = w * 0.24;
+    double t = w * 0.21;
+    if (d == 0) {
+        // zero: an open oval ring (reads as "0" from far away, unlike a seven-segment box that blurs into a block)
+        const int N = 28;
+        double cx = w * 0.5, cy = h * 0.5, ro = w * 0.5, ri = w * 0.5 - t, ho = h * 0.5, hi = h * 0.5 - t * 0.9;
+        V3 p = o + Z * 0.004;
+        for (int k = 0; k < N; k++) {
+            double a0 = 2 * kPi * k / N, a1 = 2 * kPi * (k + 1) / N;
+            auto at = [&](double a, double rx, double ry) { return p + X * (cx + rx * std::cos(a)) + Y * (cy + ry * std::sin(a)); };
+            double uv[8] = {0, 0, 0, 1, 1, 1, 1, 0};
+            Quad(m, at(a0, ri, hi), at(a0, ro, ho), at(a1, ro, ho), at(a1, ri, hi), Z, uv, col);
+        }
+        return;
+    }
     for (const char* s = segs[d]; *s; s++) {
         double x0, y0, x1, y1;
         switch (*s) {

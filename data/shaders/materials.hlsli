@@ -219,10 +219,16 @@ float ChainLink(float2 uv) {
     const float cell = 0.06, wire = 0.0035;
     float a = (uv.x + uv.y) / cell, b = (uv.x - uv.y) / cell;
     float w = wire / cell * 1.414;
-    float fa = fwidth(a), fb = fwidth(b);
-    float da = abs(frac(a + 0.5) - 0.5), db = abs(frac(b + 0.5) - 0.5);
-    float ca = saturate((w * 0.5 - da) / max(fa, 1e-4) + 0.5), cb = saturate((w * 0.5 - db) / max(fb, 1e-4) + 0.5);
-    ca = lerp(ca, w, saturate(fa * 1.5 - 0.3)); cb = lerp(cb, w, saturate(fb * 1.5 - 0.3));
+    // exact box filter of a periodic wire (width w per unit period) over the pixel footprint: the integral of the
+    // wire pattern from x - f/2 to x + f/2, divided by f. Keeps the average coverage right at any distance, so
+    // the mesh fades to an even haze instead of moire.
+    float fa = max(fwidth(a), 1e-4), fb = max(fwidth(b), 1e-4);
+    // integral of the 0/1 wire pattern from 0 to x (wire centred on integers)
+    #define WIRE_I(x) (floor(x) * w + clamp(frac(x) - (1 - w * 0.5), 0, w * 0.5) + min(frac(x), w * 0.5))
+    float ca = (WIRE_I(a + fa * 0.5) - WIRE_I(a - fa * 0.5)) / fa;
+    float cb = (WIRE_I(b + fb * 0.5) - WIRE_I(b - fb * 0.5)) / fb;
+    #undef WIRE_I
+    ca = saturate(ca); cb = saturate(cb);
     return 1 - (1 - ca) * (1 - cb);
 }
 
@@ -235,8 +241,10 @@ float SignBox(float2 p, float2 lo, float2 hi) {
     return a.x * a.y;
 }
 void MatSign(inout Surface s, float3 uva) {
-    float seed = fmod(uva.z, 1000) + matP.x;
-    float H = max(floor(uva.z / 1000) * 0.1, 0.0); if (H < 0.05) H = 1;
+    // uva.z is interpolated: round it before hashing, or interpolation error picks a different design per pixel (speckle)
+    float code = floor(uva.z + 0.5);
+    float seed = fmod(code, 1000) + floor(matP.x + 0.5);
+    float H = max(floor(code / 1000) * 0.1, 0.0); if (H < 0.05) H = 1;
     float2 p = float2(uva.x, uva.y * H);              // metres on the board
     float h0 = Hash(float2(seed, 1.7)), h1 = Hash(float2(seed, 5.1)), h2 = Hash(float2(seed, 9.2));
     float3 c0 = s.albedo;
@@ -266,6 +274,11 @@ void MatSign(inout Surface s, float3 uva) {
         float cv = frac((p.y / H) * 1.2 + cx * 0.6);
         ink = SignBox(float2(cv, 0.5), float2(0.0, 0), float2(0.45, 1)) * SignBox(p, float2(-1e4, H * 0.12), float2(1e4, H * 0.88));
     }
+    // far away the design shrinks below a few pixels: blend to its average coverage instead of aliasing
+    float fpx = max(fwidth(p.x), fwidth(p.y));
+    float far = saturate(fpx / (H * 0.06) - 0.6);
+    const float inkAvg[4] = {0.22, 0.35, 0.25, 0.30}, accAvg[4] = {0.14, 0.0, 0.12, 0.0};
+    ink = lerp(ink, inkAvg[type], far); acc = lerp(acc, accAvg[type], far);
     float3 alb = lerp(c0, c1, ink);
     alb = lerp(alb, c2, acc);
     // weathering: faint dust toward the bottom, sun-fade

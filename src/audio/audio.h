@@ -76,6 +76,7 @@ public:
     int SamplesLoaded() const;  // recordings in use by the device synth (0 = pure synth)
     void Shutdown();            // safe to call repeatedly and before Init
     bool Running() const { return device_ != nullptr; }
+    bool Healthy() const;       // device open and still started (false after the output device went away)
     void SetSettings(const AudioSettings& s);           // any ONE thread (single writer)
     void Push(const AudioFrame& f);                      // sim thread, every tick (lock-free, single writer)
     // Offline: render n stereo frames (interleaved L R float) at `rate` using frame f (no device).

@@ -19,11 +19,20 @@ static void BindAll(Ini& ini, AppSettings& a, bool load) {
     ini.Bind(s, "fovScale", d.fovScale, load); ini.Bind(s, "vsync", d.vsync, load); ini.Bind(s, "msaa", d.msaa, load);
     ini.Bind(s, "fullscreen", d.fullscreen, load);
     ini.Bind(s, "seatX", d.seatX, load); ini.Bind(s, "seatY", d.seatY, load); ini.Bind(s, "seatZ", d.seatZ, load);
+    ini.Bind(s, "mirrorYawL", d.mirrorYawL, load); ini.Bind(s, "mirrorPitchL", d.mirrorPitchL, load);
+    ini.Bind(s, "mirrorYawR", d.mirrorYawR, load); ini.Bind(s, "mirrorPitchR", d.mirrorPitchR, load);
     ini.Bind(s, "headMotion", d.headMotion, load); ini.Bind(s, "exposure", d.exposure, load);
     ini.Bind(s, "camShake", d.camShake, load);
     ini.Bind(s, "quality", d.quality, load); ini.Bind(s, "dynRes", d.dynRes, load); ini.Bind(s, "dynTargetFps", d.dynTargetFps, load);
     ini.Bind(s, "resScale", d.resScale, load); ini.Bind(s, "timeOfDay", d.timeOfDay, load);
     ini.Bind(s, "cloudCover", d.cloudCover, load); ini.Bind(s, "haze", d.haze, load);
+    ini.Bind(s, "fpsTarget", d.fpsTarget, load);
+    ini.Bind(s, "virtualDash", d.virtualDash, load); ini.Bind(s, "virtualDashCm", d.virtualDashCm, load);
+    ini.Bind(s, "hud", d.hud, load); ini.Bind(s, "hudDelta", d.hudDelta, load);
+
+    auto& as = a.assist; s = "assists";
+    ini.Bind(s, "steerSpeedSens", as.steerSpeedSens, load); ini.Bind(s, "counterSteer", as.counterSteer, load);
+    ini.Bind(s, "steerSpeed", as.steerSpeed, load); ini.Bind(s, "autoShift", as.autoShift, load);
 
     auto& au = a.audio; s = "audio";
     ini.Bind(s, "master", au.master, load); ini.Bind(s, "engine", au.engine, load);
@@ -32,6 +41,7 @@ static void BindAll(Ini& ini, AppSettings& a, bool load) {
     auto& c = a.ctl; s = "controls";
     ini.Bind(s, "wheelBaseRotation", c.wheelBaseRotation, load); ini.Bind(s, "pedalDeadzone", c.pedalDeadzone, load);
     ini.Bind(s, "brakeGamma", c.brakeGamma, load);
+    ini.Bind(s, "padDeadzone", c.padDeadzone, load); ini.Bind(s, "padCurve", c.padCurve, load);
     if (load) c.ffbDeviceMatch = ini.GetS(s, "ffbDeviceMatch", c.ffbDeviceMatch); else ini.SetS(s, "ffbDeviceMatch", c.ffbDeviceMatch);
     BindAxis(ini, "steer", c.steer, load); BindAxis(ini, "throttle", c.throttle, load);
     BindAxis(ini, "brake", c.brake, load); BindAxis(ini, "clutch", c.clutch, load);
@@ -51,7 +61,8 @@ static void BindAll(Ini& ini, AppSettings& a, bool load) {
 
     s = "car";
     ini.Bind(s, "absLevel", a.absLevel, load); ini.Bind(s, "tcLevel", a.tcLevel, load); ini.Bind(s, "brakeBias", a.brakeBias, load);
+    ini.Bind("app", "setupDone", a.setupDone, load);
 }
 
-void AppSettings::Load() { Ini ini; if (ini.Load(UserDir() + "apexsim.ini")) BindAll(ini, *this, true); }
-void AppSettings::Save() const { Ini ini; BindAll(ini, const_cast<AppSettings&>(*this), false); ini.Save(UserDir() + "apexsim.ini"); }
+void AppSettings::Load() { Ini ini; if (ini.Load(UserDir() + "apexsim.ini")) { BindAll(ini, *this, true); loaded = true; } }
+void AppSettings::Save() const { if (readOnly) return; Ini ini; BindAll(ini, const_cast<AppSettings&>(*this), false); ini.Save(UserDir() + "apexsim.ini"); }

@@ -525,12 +525,12 @@ void Cockpit::Build(Renderer& r, const CarParams& cp) {
     MeshCPU G[G_COUNT];
     MeshCPU& carbon = G[G_CARBON]; MeshCPU& fabric = G[G_FABRIC]; MeshCPU& satin = G[G_SATIN]; MeshCPU& metal = G[G_METAL];
     MeshCPU& paint = G[G_PAINT]; MeshCPU& trim = G[G_TRIM]; MeshCPU& glass = G[G_GLASS]; MeshCPU& screen = G[G_SCREEN];
-    MeshCPU& mirh = G[G_MIRHOUSE];   // door mirror housings: not drawn into the mirror views (they sit between the reflected eye and the glass)
+    MeshCPU& mirh = G[G_MIRHOUSE]; MeshCPU& ddu = G[G_DDU]; MeshCPU& dduScr = G[G_DDUSCREEN];   // door mirror housings: not drawn into the mirror views (they sit between the reflected eye and the glass)
     // palette (sRGB vertex colours; material colour = white)
     const uint32_t cCarbon = Srgb(0.30, 0.30, 0.32), cFlock = Srgb(0.13, 0.13, 0.135), cHead = Srgb(0.15, 0.15, 0.155);
     const uint32_t cSatin = Srgb(0.10, 0.10, 0.105), cCage = Srgb(0.20, 0.205, 0.21), cFloor = Srgb(0.12, 0.12, 0.125);
     const uint32_t cBulk = Srgb(0.34, 0.35, 0.36), cRed = Srgb(0.72, 0.05, 0.04), cBlackPlastic = Srgb(0.07, 0.07, 0.075);
-    const uint32_t cSeat = Srgb(0.10, 0.10, 0.105), cFoam = Srgb(0.06, 0.06, 0.062), cPaint = Srgb(0.82, 0.825, 0.835);   // ~0.65 linear: below the sky so the clear coat reads
+    const uint32_t cSeat = Srgb(0.10, 0.10, 0.105), cFoam = Srgb(0.06, 0.06, 0.062), cPaint = Srgb(0.15, 0.23, 0.36);     // deep steel blue (generic livery): dark base so the clear coat reflections and curvature read
     const uint32_t cTrim = Srgb(0.06, 0.06, 0.065), cAlu = Srgb(0.80, 0.80, 0.80), cGold = Srgb(0.95, 0.70, 0.28);
     const RefFn toEye = Toward(E);
 
@@ -725,22 +725,28 @@ void Cockpit::Build(Renderer& r, const CarParams& cp) {
     {
         // driver display: faces the eye
         V3 C{E.x, 0.305, 0.335};
+        dduC_ = C; eye_ = E;
         V3 toE = Norm(E - C);
         V3 Zl = -toE;                                    // local +Z away from the driver
         V3 Xl = Norm(Cross(V3{0, 1, 0}, Zl)); V3 Yl = Cross(Zl, Xl);
         M4 F = Basis(Xl, Yl, Zl, C);
-        RoundBox(satin, F, {0.103, 0.072, 0.019}, 0.012, 2, cBlackPlastic);
+        RoundBox(ddu, F, {0.103, 0.072, 0.019}, 0.012, 2, cBlackPlastic);
         // mount to the column
-        RoundBox(satin, M4::Translate(0, -0.06f, 0.04f) * F, {0.05, 0.02, 0.03}, 0.008, 1, cBlackPlastic);
+        RoundBox(ddu, M4::Translate(0, -0.06f, 0.04f) * F, {0.05, 0.02, 0.03}, 0.008, 1, cBlackPlastic);
         // screen quad (atlas UVs)
         double w = 0.084, h = 0.0525;
-        uint32_t base = (uint32_t)screen.v.size();
+        uint32_t base = (uint32_t)dduScr.v.size();
         for (int j = 0; j <= 1; j++) for (int i = 0; i <= 1; i++) {
             auto uv = atlasUV(kDashX0, kDashY0, kDashX1, kDashY1, i, j);
             V3 p = XfP(F, {(i ? w : -w), (j ? -h : h), -0.0195});
-            screen.v.push_back(MkV(p, -Zl, uv.first, uv.second, 0xFFFFFFFF, 0.3f));
+            dduScr.v.push_back(MkV(p, -Zl, uv.first, uv.second, 0xFFFFFFFF, 0.3f));
         }
-        screen.i.insert(screen.i.end(), {base, base + 1, base + 3, base, base + 3, base + 2});
+        dduScr.i.insert(dduScr.i.end(), {base, base + 1, base + 3, base, base + 3, base + 2});
+        // binnacle stalk for the virtual dash offset: unit height (y 0..1), scaled at draw time
+        MeshCPU st;
+        RoundBox(st, M4::Translate(0, 0.5f, 0), {0.04, 0.5, 0.022}, 0.006, 1, cBlackPlastic);
+        stalkMesh_ = r.CreateMesh(st);
+        stalkBase_ = C + Yl * (-0.06) + Zl * 0.02;
     }
     M4 camF;
     {
@@ -1076,16 +1082,78 @@ void Cockpit::Build(Renderer& r, const CarParams& cp) {
         for (int k : tri) q.i.push_back((uint32_t)k);
         int k = sd < 0 ? 1 : 2;
         mirrorMesh_[k] = r.CreateMesh(q);
+        mirC_[k] = C; mirN0_[k] = n; mirRd_[k] = rd;
         mirrorLocal_[k].bl = C - rightg * (w / 2) - upg * (h / 2);
         mirrorLocal_[k].br = C + rightg * (w / 2) - upg * (h / 2);
         mirrorLocal_[k].tl = C - rightg * (w / 2) + upg * (h / 2);
         mirrorLocal_[k].enabled = true;
     }
 
+    // ---------------- rear: deck lid, tail panel, rear window, swan-neck wing (seen in the mirrors / rear camera) ----------------
+    {
+        const double zDeck0 = -1.74, zDeck1 = -2.44;
+        auto deckH = [&](double x, double z) {
+            double t = Clamp((zDeck0 - z) / (zDeck0 - zDeck1), 0.0, 1.0), ax = std::fabs(x);
+            double y = 0.535 - 0.045 * t - 0.03 * t * t;
+            y += 0.02 * (1 - std::min(1.0, (x / 0.9) * (x / 0.9)));
+            // rear arches: the deck rolls over the wide rear wings
+            double ez = (z - cp.RearAxleZ()) / 0.55;
+            y -= 0.10 * Smoothstep(0.55, 0.98, ax) * (1 - 0.6 * std::exp(-ez * ez));
+            return y;
+        };
+        const int NX = 30, NZ = 12;
+        std::vector<V3> P;
+        for (int j = 0; j <= NZ; j++) for (int i = 0; i <= NX; i++) {
+            double x = -0.98 + 1.96 * i / NX, z = Lerp1(zDeck0 + 0.02, zDeck1, (double)j / NZ);
+            P.push_back({x, deckH(x, z), z});
+        }
+        Grid(paint, P, NX, NZ, cPaint, Dir({0, 1, 0}));
+        // tail panel down to the diffuser
+        PatchF(paint, NX, 3, [&](double u, double v) {
+            double x = -0.98 + 1.96 * u;
+            return V3{x, Lerp1(deckH(x, zDeck1), -0.20, v), zDeck1 - 0.03 * v};
+        }, cPaint, Dir({0, 0, -1}));
+        // rear quarter tops: close the gap between the flank skins and the deck edge
+        for (int sd = -1; sd <= 1; sd += 2)
+            PatchF(paint, 16, 3, [&](double u, double v) {
+                double z = Lerp1(-1.70, zDeck1, u);
+                double xo = 0.885 + 0.11 * std::exp(-std::pow((z - cp.RearAxleZ()) / 0.55, 2));
+                double x = Lerp1(xo, 0.97, v);
+                return V3{sd * x, Lerp1(BeltY(-0.85) - 0.01, deckH(sd * 0.97, z), v), z};
+            }, cPaint, Dir({(double)sd, 0.6, 0}));
+        // rear window (dark tinted, in the trim group so it shows in the camera / mirrors)
+        PatchF(trim, 10, 4, [&](double u, double v) {
+            double x = Lerp1(-0.62, 0.62, u) * Lerp1(1.0, 0.92, v);
+            double z = Lerp1(-0.86, zDeck0 + 0.02, v);
+            double y = Lerp1(0.745, deckH(x, zDeck0 + 0.02) + 0.004, v) - 0.03 * std::sin(kPi * v) * 0.3;
+            return V3{x, y, z};
+        }, Srgb(0.03, 0.035, 0.04), Dir({0, 1, -0.6}));
+        // swan-neck rear wing: main plane + flap, end plates, two pylons from the deck over the top of the plane
+        const double wy = 0.95, wz0 = -2.20, wz1 = -2.50, span = 0.90;
+        auto aero = [&](double zc0, double zc1, double y0, double y1, double thick) {
+            for (int side = 0; side < 2; side++)
+                PatchF(trim, 20, 4, [&, side](double u, double v) {
+                    double x = Lerp1(-span, span, u);
+                    double z = Lerp1(zc0, zc1, v), y = Lerp1(y0, y1, v) + (side ? 1 : -1) * thick * std::sin(kPi * std::sqrt(v)) * 0.5;
+                    return V3{x, y, z};
+                }, cTrim, Dir({0, side ? 1.0 : -1.0, 0}));
+        };
+        aero(wz0, wz0 - 0.24, wy, wy + 0.035, 0.030);                 // main plane
+        aero(wz0 - 0.21, wz1, wy + 0.055, wy + 0.13, 0.016);           // gurney-style flap
+        for (int sd = -1; sd <= 1; sd += 2) {
+            // end plate
+            RoundBox(trim, M4::Translate((float)(sd * (span + 0.01)), (float)(wy - 0.02), (float)((wz0 + wz1) * 0.5 - 0.02)), {0.006, 0.16, 0.24}, 0.004, 1, cTrim);
+            // swan-neck pylon: rises from the deck behind the plane and hooks over its top surface
+            double px = sd * 0.34, zb = -2.30;
+            std::vector<V3> path = {{px, deckH(px, zb) - 0.01, zb}, {px, wy - 0.10, -2.38}, {px, wy + 0.10, -2.30}, {px, wy + 0.06, -2.22}};
+            TubePath(trim, path, 0.014, 8, cTrim, 0.06, true);
+        }
+    }
+
     // ---------------- bake AO + sky visibility, upload ----------------
     {
         AoBaker bk;
-        for (int g = 0; g < G_COUNT; g++) if (g != G_GLASS && g != G_SCREEN) bk.Add(G[g]);
+        for (int g = 0; g < G_COUNT; g++) if (g != G_GLASS && g != G_SCREEN && g != G_DDUSCREEN) bk.Add(G[g]);
         bk.Build(0.05);
         std::vector<MeshCPU*> rec;
         for (int g = 0; g < G_COUNT; g++) if (g != G_GLASS) rec.push_back(&G[g]);
@@ -1182,6 +1250,39 @@ void Cockpit::Build(Renderer& r, const CarParams& cp) {
     }
 }
 
+static Quat Between(const V3& a, const V3& b) {
+    V3 ax = Cross(a, b); double sn = Len(ax), cs = Dot(a, b);
+    if (sn < 1e-9) return Quat{};
+    double ang = std::atan2(sn, cs);
+    Quat q = Quat::AxisAngle(ax, ang);
+    if (Len(q.Rot(a) - b) > Len(Quat::AxisAngle(ax, -ang).Rot(a) - b)) q = Quat::AxisAngle(ax, -ang);   // handedness-proof
+    return q;
+}
+
+V3 Cockpit::MirrorAim(int k) const {
+    V3 rd = mirRd_[k];
+    if (Len(rd) < 0.5) return rd;
+    // trims in azimuth / elevation of the reflected (rearward) direction: + yaw = toward +x (car right), + pitch = up
+    double h = std::sqrt(rd.x * rd.x + rd.z * rd.z);
+    double el = std::atan2(rd.y, h) + trimPitch_[k] * kDeg;
+    double az = std::atan2(rd.x, -rd.z) + trimYaw_[k] * kDeg;
+    return Norm(V3{std::cos(el) * std::sin(az), std::sin(el), -std::cos(el) * std::cos(az)});
+}
+
+Quat Cockpit::MirrorRot(int k) const {
+    if (Len(mirN0_[k]) < 0.5) return Quat{};
+    V3 E = eye_ + eyeOff_;
+    V3 d = Norm(mirC_[k] - E);                 // eye -> mirror
+    V3 n = Norm(MirrorAim(k) - d);             // bisector: reflects d into the aim direction
+    return Between(mirN0_[k], n);
+}
+
+double Cockpit::LiftFor(double angleBelowDeg) const {
+    double tn = std::tan(Clamp(angleBelowDeg, 1.0, 60.0) * kDeg);
+    double dy = dduC_.y - eye_.y, dz = dduC_.z - eye_.z;
+    return std::max(0.0, (-tn * dz - dy) / (1 - 0.35 * tn));
+}
+
 // =================================================================================================
 void Cockpit::Draw(Renderer& r, const RenderState& s, const CarParams& cp, const SimStatus& st) {
     (void)st; (void)cp;
@@ -1199,8 +1300,21 @@ void Cockpit::Draw(Renderer& r, const RenderState& s, const CarParams& cp, const
         Material m = mat(MAT_SCREEN, 0.1f); m.emissive = 1.6f; m.p0 = 0; m.p1 = 0; m.p2 = 1; m.p3 = 1;
         r.Draw(mesh_[G_SCREEN], car, m, kFlagsInterior | DF_NO_CAST);
     }
+    // driver display (optionally raised into view: virtual dash offset)
+    M4 lift = M4::Translate(0, (float)lift_, (float)(-0.35 * lift_));
+    if (lift_ > 0.005 && stalkMesh_ >= 0) {
+        // raised binnacle: a stalk from inside the dash / column shroud up to the lifted display (nothing floats)
+        M4 sc = M4::Identity(); sc.m[1][1] = (float)(lift_ + 0.12);
+        V3 b = stalkBase_ + V3{0, -0.12, -0.35 * lift_ * 0.5};
+        r.Draw(stalkMesh_, sc * M4::Translate((float)b.x, (float)b.y, (float)b.z) * car, mat(MAT_PLASTIC, 0.5f, 0.3f), kFlagsInterior);
+    }
+    if (mesh_[G_DDU] >= 0) r.Draw(mesh_[G_DDU], lift * car, mat(MAT_PLASTIC, 0.50f, 0.3f), kFlagsInterior);
+    if (mesh_[G_DDUSCREEN] >= 0) {
+        Material m = mat(MAT_SCREEN, 0.1f); m.emissive = 1.6f; m.p0 = 0; m.p1 = 0; m.p2 = 1; m.p3 = 1;
+        r.Draw(mesh_[G_DDUSCREEN], lift * car, m, kFlagsInterior | DF_NO_CAST);
+    }
     // steering wheel
-    M4 wheel = M4::FromRT(Quat::AxisAngle({0, 0, 1}, -s.steerWheelDeg * kDeg), {0, 0, 0}) * wheelLocal_ * car;
+    M4 wheel = M4::FromRT(Quat::AxisAngle({0, 0, 1}, -s.steerWheelDeg * kDeg), {0, 0, 0}) * wheelLocal_ * car;   // the wheel stays on its column (only the display rises)
     if (wheel_[W_CARBON] >= 0) r.Draw(wheel_[W_CARBON], wheel, mat(MAT_CARBON, 0.35f, 0.9f, 1.0f), kFlagsInterior);
     if (wheel_[W_GRIP] >= 0) r.Draw(wheel_[W_GRIP], wheel, mat(MAT_RUBBER, 0.85f), kFlagsInterior);
     if (wheel_[W_PLASTIC] >= 0) r.Draw(wheel_[W_PLASTIC], wheel, mat(MAT_PLASTIC, 0.45f, 0.6f), kFlagsInterior);
@@ -1221,12 +1335,20 @@ void Cockpit::Draw(Renderer& r, const RenderState& s, const CarParams& cp, const
         if (md.camera) {
             md.pos = s.pos + s.rot.Rot(mirrorLocal_[k].pos); md.fwd = s.rot.Rot(mirrorLocal_[k].fwd); md.up = s.rot.Rot(mirrorLocal_[k].up);
         } else {
-            md.bl = s.pos + s.rot.Rot(mirrorLocal_[k].bl); md.br = s.pos + s.rot.Rot(mirrorLocal_[k].br); md.tl = s.pos + s.rot.Rot(mirrorLocal_[k].tl);
+            Quat mq = MirrorRot(k);
+            const V3& C = mirC_[k];
+            V3 bl = C + mq.Rot(mirrorLocal_[k].bl - C), br = C + mq.Rot(mirrorLocal_[k].br - C), tl = C + mq.Rot(mirrorLocal_[k].tl - C);
+            md.bl = s.pos + s.rot.Rot(bl); md.br = s.pos + s.rot.Rot(br); md.tl = s.pos + s.rot.Rot(tl);
             md.convex = 1.55;   // door mirrors are slightly convex: wider view, less aim-sensitive
         }
         r.SetMirror(k, md);
         Material mm; mm.id = MAT_MIRROR; mm.p0 = (float)k;
         if (md.camera) { mm.p1 = 1; mm.p2 = (float)std::min(1.0, camAspect_ / slotAspect); mm.emissive = 1; }
-        r.Draw(mirrorMesh_[k], car, mm, DF_CABIN | DF_NO_MIRROR | DF_NO_CAST | (md.camera ? DF_INTERIOR : 0));
+        M4 glass = car;
+        if (!md.camera) {   // the glass tilts about its centre with the auto-aim / trim
+            const V3& C = mirC_[k];
+            glass = M4::Translate((float)-C.x, (float)-C.y, (float)-C.z) * M4::FromRT(MirrorRot(k), C) * car;
+        }
+        r.Draw(mirrorMesh_[k], glass, mm, DF_CABIN | DF_NO_MIRROR | DF_NO_CAST | (md.camera ? DF_INTERIOR : 0));
     }
 }

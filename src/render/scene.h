@@ -13,6 +13,10 @@ class Scene {
 public:
     void Build(Renderer& r, const Track& t, const CarParams& cp);
     void Draw(Renderer& r, const RenderState& s, const CarParams& cp, const SimStatus& st);
+    void SetDashLift(double m) { cockpit_.SetDashLift(m); }
+    double DashLiftFor(double angleBelowDeg) const { return cockpit_.LiftFor(angleBelowDeg); }
+    void SetEyeOffset(const V3& off) { cockpit_.SetEyeOffset(off); }
+    void SetMirrorTrim(int k, double yawDeg, double pitchDeg) { cockpit_.SetMirrorTrim(k, yawDeg, pitchDeg); }
 private:
     void BuildRoad(Renderer& r, const Track& t, const CarParams& cp);
     void BuildTerrain(Renderer& r, const Track& t);

@@ -118,7 +118,11 @@ float CloudDensity(float2 p) {
     float d = saturate(base * 1.25 - (1 - base) * det * 0.5);
     return d * d * (3 - 2 * d);
 }
+// The lit pixel shader sets gCloud from a per-vertex value (clouds are hundreds of metres across): saves
+// three noise fetches per pixel. -1 = evaluate here.
+static float gCloud = -1;
 float CloudShadow(float3 wp) {
+    if (gCloud >= 0) return gCloud;
     if (misc.w < 0.5) return 1;
     float h = kCloudH - wp.y;
     float2 p = wp.xz + sunDir.xz / max(sunDir.y, 0.12) * h;

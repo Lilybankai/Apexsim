@@ -9,8 +9,10 @@
 
 namespace {
 
+// fonts 3..5 (UiInitFonts) are baked large for the 2x display atlas; 0..2 are the UI fonts (fallback)
 ImFont* Font(int i) {
     ImFontAtlas* a = ImGui::GetIO().Fonts;
+    if (i + 3 < a->Fonts.Size) return a->Fonts[i + 3];
     return (i < a->Fonts.Size) ? a->Fonts[i] : a->Fonts[0];
 }
 // alignX: 0 left, 0.5 centre, 1 right
@@ -59,7 +61,8 @@ void RenderCarDisplays(Renderer& r, const SimStatus& st, const CarParams& cp) {
     ID3D11RenderTargetView* rtv = r.DisplayRTV();
     if (!rtv) return;
     const CarTelemetry& t = st.tel;
-    const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0f, 0.1f);
+    static double lastT = -1; const double nowT = ImGui::GetTime();   // own clock: not called every frame
+    const float dt = lastT < 0 ? 0.0f : (float)std::clamp(nowT - lastT, 0.0, 0.1); lastT = nowT;
     // ---- derived live state ----
     {
         DashState& D = gD;
@@ -228,7 +231,11 @@ void RenderCarDisplays(Renderer& r, const SimStatus& st, const CarParams& cp) {
     dd.TotalVtxCount = dl.VtxBuffer.Size;
     dd.TotalIdxCount = dl.IdxBuffer.Size;
     dd.DisplayPos = ImVec2(0, 0);
-    dd.DisplaySize = ImVec2(1024, 512);
+    // the layout is in 1024x512 units; the atlas is 2x: scale the geometry (text uses fonts baked at 2x size)
+    const float S = (float)r.DisplayW() / 1024.0f;
+    for (ImDrawVert& v : dl.VtxBuffer) { v.pos.x *= S; v.pos.y *= S; }
+    for (ImDrawCmd& cmd : dl.CmdBuffer) { cmd.ClipRect.x *= S; cmd.ClipRect.y *= S; cmd.ClipRect.z *= S; cmd.ClipRect.w *= S; }
+    dd.DisplaySize = ImVec2((float)r.DisplayW(), (float)r.DisplayH());
     dd.FramebufferScale = ImVec2(1, 1);
     ID3D11DeviceContext* ctx = r.Ctx();
     float c[4] = {0, 0, 0, 1};
@@ -236,4 +243,5 @@ void RenderCarDisplays(Renderer& r, const SimStatus& st, const CarParams& cp) {
     ctx->OMSetRenderTargets(1, &rtv, nullptr);
     ImGui_ImplDX11_RenderDrawData(&dd);
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    r.GenerateDisplayMips();
 }

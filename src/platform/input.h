@@ -31,6 +31,8 @@ struct ControlsConfig {
     double wheelBaseRotation = 720;  // deg lock-to-lock set in the wheelbase software (Pit House)
     double pedalDeadzone = 0.02;
     double brakeGamma = 1.0;         // >1 = more travel for the first part of the brake
+    double padDeadzone = 0.08;       // gamepad stick dead zone (fraction)
+    double padCurve = 1.5;           // stick response exponent (1 = linear, >1 = finer near centre)
     std::string ffbDeviceMatch = "MOZA"; // substring; "" = first FFB device
 };
 
@@ -42,26 +44,37 @@ struct DeviceView {      // snapshot for the UI
 struct InputFrame {      // result of one poll, physics thread
     double steerDeg = 0;     // physical wheel angle (deg, + = right); keyboard/pad map into this too
     double steerVelDps = 0;
+    double steerTarget = 0;  // keyboard / gamepad: stick or keys -1..1 (+ = right), shaped; the sim's VirtualSteer turns it into steering
     double throttle = 0, brake = 0, clutch = 0;
     bool shiftUp = false, shiftDown = false, reset = false;
     bool absUp = false, absDown = false, tcUp = false, tcDown = false;
     bool haveWheel = false;  // physical steering axis bound and present
+    bool wheelBound = false; // a steering axis is bound (it may be unplugged: then haveWheel is false)
     int source = 0;          // 0 none, 1 wheel, 2 gamepad, 3 keyboard
 };
 
 class Input {
 public:
+    // passive: never open a device exclusively and never create force effects (test runs share the wheel)
+    void SetPassive(bool p) { passive_ = p; }
+    enum class FfbState { None, Active, Busy, Passive };
+    FfbState GetFfbState() const { return ffbState_; }
+    int FfbActivations() const { return ffbActiveCount_; }
     bool Init(HWND hwnd);
     void Shutdown();
     void Rescan();                       // re-enumerate devices (hot-plug)
     InputFrame Poll(double dt, const ControlsConfig& cfg, double carRotationDeg);
 
     // FFB on the wheel device
-    bool HaveFfb() const { return cf_ != nullptr; }
+    bool HaveFfb() const { return cf_ != nullptr; }           // force effects running
+    bool FfbWheelPresent() const { return ffbDev_ != nullptr; } // a force-feedback wheel is connected (maybe busy / passive)
     void SetForce(double f);             // -1..1 DI nominal
     void SetDamper(double coef);         // 0..1
     void StopForces();
     std::string FfbName() const { return ffbName_; }
+    bool FfbDeviceOk() const { return ffbDev_ && ffbDev_->ok; }
+    // Crash / exit safety: zero and stop every force effect of the open wheel (any thread).
+    static void EmergencyStop();
 
     // Binding detection (call from physics thread via Sim)
     enum class Detect { None, Steer, Throttle, Brake, Clutch, ShiftUp, ShiftDown, Reset, AbsUp, AbsDown, TcUp, TcDown };
@@ -82,6 +95,10 @@ private:
     void OpenDevices();
     void CloseDevices();
     void CreateEffects(Dev& dv);
+    bool TryExclusive();
+    void ReleaseEffects();
+    bool passive_ = false; FfbState ffbState_ = FfbState::None; double ffbRetryT_ = 0; int ffbActiveCount_ = 0;
+    int ffbFailSim_ = 2;   // APEXSIM_FFB_FAIL test hook: the first attempts fail
     static long AxisVal(const DIJOYSTATE2& s, int a);
     Dev* Find(const std::string& name);
     void UpdateDetect(double dt, ControlsConfig* out);
@@ -94,8 +111,8 @@ private:
     std::string ffbName_, ffbMatch_;
     long lastMag_ = 0x7fffffff, lastDamp_ = -1;
     double lastSteerDeg_ = 0, steerVel_ = 0;
-    // keyboard / pad smoothing
-    double kbSteer_ = 0, kbThr_ = 0, kbBrk_ = 0;
+    // keyboard / pad pedal ramps
+    double kbThr_ = 0, kbBrk_ = 0;
     bool prevBtn_[11] = {};
     // detection
     Detect detect_ = Detect::None; double detectLeft_ = 0; bool detectDone_ = false;

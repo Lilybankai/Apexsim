@@ -6,6 +6,8 @@
 #include <windows.h>
 #include "../src/physics/car.h"
 #include "../src/sim/autopilot.h"
+#include "../src/sim/assist.h"
+#include <vector>
 #include "../src/ffb/ffb.h"
 #include "../src/core/ini.h"
 
@@ -14,6 +16,7 @@ static CarParams gP;
 static std::string gTrace; // physics_test.exe -trace <test>: print a time series for that test
 static std::string gLapTrack; static int gLaps = 3;  // -lap <track>: only run headless autopilot laps of data/tracks/<track>
 static double gBrakePedal = 1; // -pedal x: brake trace with a partial pedal and ABS off (passive pitch response)
+static bool gPadOnly = false;  // -pad: only the keyboard/gamepad fallback laps
 
 struct Driver {
     // simple helpers
@@ -523,6 +526,64 @@ static void TestLap(const std::string& trackName, int laps) {
     if (gTrace == "lap") ap.DumpProfile("lap_profile.csv");
 }
 
+// Keyboard / gamepad fallback, driven headlessly: the autopilot plays a human on a pad. Its wanted steering
+// goes through a 120 ms reaction delay and a 1/64 thumb resolution onto a stick (relative to the
+// speed-dependent lock the assist allows), the pedals are digital keys (on/off at 50 % / 20 %) through the
+// same ramps as the keyboard, gears from the AutoShifter. Everything else (car, track, recovery) as TestLap.
+static void TestPadLap(const std::string& trackName, int laps, bool digitalPedals) {
+    static Track tr; std::string err;
+    if (!LoadTrack(DataDir() + "tracks\\" + trackName + "\\", tr, err)) { printf("[pad lap] %s\n", err.c_str()); return; }
+    Car c; c.Init(gP, &tr); c.Reset(tr.startPos, tr.startYaw);
+    Autopilot ap; ap.Build(tr, c);
+    DriveAssists as; VirtualSteer vs; AutoShifter sh;
+    double t = 0, lapStart = 0, lastS = -1, progS = 0, progT = 0, stuck = 0, thr = 0, brk = 0, best = 0;
+    bool halfway = false; int done = 0, resets = 0, wallsAtLap = 0;
+    std::vector<double> delay(120, 0.0); size_t di = 0;
+    double maxSteerRate = 0, prevSteer = 0;
+    while (done < laps && t < 220.0 * laps) {
+        CarInput want = ap.Drive(c, CarInput{});
+        double lim = VirtualSteer::Limit(c, as.steerSpeedSens);
+        double stick = std::round(Clamp(want.steer / std::max(lim, 0.05), -1.0, 1.0) * 64) / 64;
+        delay[di] = stick; di = (di + 1) % delay.size();
+        double stickNow = delay[di];
+        CarInput in;
+        in.steer = vs.Update(stickNow, 2, c, as, DT);
+        maxSteerRate = std::max(maxSteerRate, std::fabs(in.steer - prevSteer) / DT); prevSteer = in.steer;
+        if (digitalPedals) {
+            double kT = want.throttle > 0.5 ? 1 : 0, kB = want.brake > 0.2 ? 1 : 0;
+            thr += Clamp(kT - thr, -DT * 6, DT * 4); brk += Clamp(kB - brk, -DT * 8, DT * 10);
+            in.throttle = thr; in.brake = brk;
+        } else { in.throttle = want.throttle; in.brake = want.brake; }
+        sh.Update(c, in, DT);
+        c.Step(in, DT); t += DT;
+        GroundHit g = tr.Query(c.pos.x, c.pos.z, c.w[0].hint);
+        stuck = c.tel.speed < 2 && t - lapStart > 8 ? stuck + DT : 0;
+        double dsP = std::remainder(g.s - progS, tr.length);
+        if (dsP > 15 || dsP < -15) { progS = g.s; progT = t; }
+        if (c.Up().y < 0.3 || stuck > 3 || t - progT > 8) {
+            printf("    pad reset at s=%.0f v=%.0f km/h gear %d stuck %.1f up %.2f\n", g.s, c.tel.speed * 3.6, c.gear, stuck, c.Up().y);
+            V3 fw; V3 p = tr.At(g.s, 0, &fw); c.Reset(p, std::atan2(fw.x, fw.z)); resets++; progT = t; vs.Reset();
+        }
+        if (lastS >= 0) {
+            if (g.s > tr.length * 0.45 && g.s < tr.length * 0.55) halfway = true;
+            if (lastS > tr.length - 60 && g.s < 60) {
+                if (halfway) {
+                    double lap = t - lapStart; done++;
+                    printf("  pad lap %d: %d:%06.3f  wall hits %d  resets %d  gear %d\n", done, (int)(lap / 60), lap - 60 * (int)(lap / 60), c.tel.wallHits - wallsAtLap, resets, c.gear);
+                    wallsAtLap = c.tel.wallHits;
+                    if (done > 1 && (best == 0 || lap < best)) best = lap;
+                }
+                lapStart = t; halfway = false;
+            }
+        }
+        lastS = g.s;
+    }
+    bool pass = done >= laps && resets == 0 && best > 0 && best < 150;
+    printf("[pad lap %s, %s pedals] best flying lap %d:%06.3f, wall hits %d, resets %d, max steer rate %.2f lock/s -> %s\n",
+           trackName.c_str(), digitalPedals ? "keyboard" : "analog trigger", (int)(best / 60), best - 60 * (int)(best / 60), c.tel.wallHits, resets, maxSteerRate,
+           pass ? "PASS" : "CHECK");
+}
+
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -530,9 +591,11 @@ int main(int argc, char** argv) {
         else if (a == "-pedal" && i + 1 < argc) gBrakePedal = atof(argv[++i]);
         else if (a == "-lap" && i + 1 < argc) gLapTrack = argv[++i];
         else if (a == "-laps" && i + 1 < argc) gLaps = atoi(argv[++i]);
+        else if (a == "-pad") gPadOnly = true;
         else gP.Load(a);
     }
     printf("APEXSIM physics test - %s, %.0f kg\n", gP.name.c_str(), gP.mass);
+    if (gPadOnly) { TestPadLap(gLapTrack.empty() ? "bathurst" : gLapTrack, 2, false); TestPadLap(gLapTrack.empty() ? "bathurst" : gLapTrack, 2, true); return 0; }
     if (!gLapTrack.empty()) { TestLap(gLapTrack, gLaps); return 0; }
     PrintTyre();
     TestStandstill();
@@ -553,5 +616,8 @@ int main(int argc, char** argv) {
     TestFfbCounterSteer();
     TestThermal();
     TestLap("bathurst", 3);
+    printf("--- keyboard / gamepad fallback (M5) ---\n");
+    TestPadLap("bathurst", 2, false);
+    TestPadLap("bathurst", 2, true);
     return 0;
 }

@@ -1125,6 +1125,11 @@ void Audio::Shutdown() {
     delete synth_; synth_ = nullptr;   // only after the device (and its callback thread) is gone
 }
 
+bool Audio::Healthy() const {
+    if (!device_) return false;
+    return ma_device_get_state(static_cast<ma_device*>(device_)) == ma_device_state_started;
+}
+
 void Audio::SetSettings(const AudioSettings& s) { SeqWrite(setSeq_, setShared_, s); }
 void Audio::Push(const AudioFrame& f) { SeqWrite(seq_, shared_, f); }
 

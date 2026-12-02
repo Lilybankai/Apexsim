@@ -59,6 +59,27 @@ RenderState Sim::Sample() {
 }
 
 
+// Personal best on disk: "time\nbinSize\nn\nt0 t1 ...": lap time at every bin of track distance (delta trace).
+static bool LoadBest(const std::string& path, double& t, std::vector<float>& trace) {
+    if (path.empty()) return false;
+    FILE* f = fopen(path.c_str(), "r"); if (!f) return false;
+    double bin = 0; int n = 0; bool ok = fscanf(f, "%lf %lf %d", &t, &bin, &n) == 3 && t > 0 && n > 0 && n < 100000;
+    trace.clear();
+    for (int i = 0; ok && i < n; i++) { float x; if (fscanf(f, "%f", &x) != 1) { ok = false; break; } trace.push_back(x); }
+    fclose(f);
+    if (!ok) { t = 0; trace.clear(); }
+    return ok;
+}
+static void SaveBest(const std::string& path, double t, const std::vector<float>& trace, double bin) {
+    if (path.empty()) return;
+    std::string tmp = path + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "w"); if (!f) return;
+    fprintf(f, "%.4f %.1f %d\n", t, bin, (int)trace.size());
+    for (size_t i = 0; i < trace.size(); i++) fprintf(f, "%.3f%c", trace[i], (i % 16 == 15) ? '\n' : ' ');
+    fprintf(f, "\n"); fclose(f);
+    MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
 void Sim::Run() {
     timeBeginPeriod(1);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
@@ -67,9 +88,10 @@ void Sim::Run() {
 
     AppSettings s; CarParams cp;
     { std::lock_guard<std::mutex> g(setM_); s = set_; cp = carParams_; }
+    input_.SetPassive(passiveInput_);
     input_.Init(hwnd_);
     // first run: steering = X axis of the force-feedback wheel
-    if (!s.ctl.steer.Valid() && input_.HaveFfb()) {
+    if (!s.ctl.steer.Valid() && input_.FfbWheelPresent()) {
         s.ctl.steer.device = input_.FfbName(); s.ctl.steer.axis = 0; s.ctl.steer.rest = 0; s.ctl.steer.full = 32767;
         std::lock_guard<std::mutex> g(setM_); set_.ctl = s.ctl; bindingsChanged_ = true;
     }
@@ -77,6 +99,7 @@ void Sim::Run() {
     car_.Init(cp, track_);
     car_.SetAssists(s.absLevel, s.tcLevel);
     car_.Reset(track_->startPos, track_->startYaw);
+    if (startS_ >= 0) { V3 fw; V3 p = track_->At(startS_, 0, &fw); car_.Reset(p, std::atan2(fw.x, fw.z)); }
 
     const double dt = 0.001;
     double t0 = QpcSeconds();
@@ -86,6 +109,14 @@ void Sim::Run() {
     double lastS = -1; bool halfway = false; double lapStart = 0;
     double flipTimer = 0, stuckTimer = 0, behindTimer = 0, progS = 0, progT = 0;
     V3 prevVel; bool havePrev = false; V3 accS;
+    // lap experience: personal best + delta trace, track limits
+    const double kBin = 10.0;
+    const int nBins = std::max(1, (int)std::ceil(track_->length / kBin));
+    double pb = 0; std::vector<float> pbTrace, curTrace(nBins, -1.f);
+    if (!LoadBest(bestFile_, pb, pbTrace) || (int)pbTrace.size() != nBins) { if ((int)pbTrace.size() != nBins) { pbTrace.clear(); } }
+    { std::lock_guard<std::mutex> g(stM_); st_.pbLap = pb; }
+    double offT = 0; bool cutThisLap = false;
+    int lastSource = 2;
 
     while (run_) {
         LARGE_INTEGER due; due.QuadPart = -5000; // 0.5 ms; we catch up on the clock below
@@ -139,16 +170,29 @@ void Sim::Run() {
                 std::lock_guard<std::mutex> g(setM_); set_.absLevel = absL; set_.tcLevel = tcL; bindingsChanged_ = true;
             }
 
-            if (doReset) {
+            bool restart = restartReq_.exchange(false);
+            if (doReset || restart) {
                 car_.Reset(track_->startPos, track_->startYaw);
+                vsteer_.Reset(); ashift_.Reset();
                 lastS = -1; halfway = false; lapStart = simTime_;
-                std::lock_guard<std::mutex> g(stM_); st_.lapValid = false;
+                std::fill(curTrace.begin(), curTrace.end(), -1.f); cutThisLap = false; offT = 0;
+                std::lock_guard<std::mutex> g(stM_);
+                // a reset to the grid starts a fresh timed lap from the line (standing start)
+                st_.lapValid = true;
+                if (restart) { st_.laps = 0; st_.lastLap = 0; st_.bestLap = 0; st_.cuts = 0; st_.resets = 0; st_.newPb = false; }
             }
 
             CarInput ci;
-            ci.steer = Clamp(in.steerDeg / (carRot / 2), -1.0, 1.0);
+            if (in.haveWheel) ci.steer = Clamp(in.steerDeg / (carRot / 2), -1.0, 1.0);
+            else {
+                if (in.source == 2 || in.source == 3) lastSource = in.source;
+                ci.steer = vsteer_.Update(in.steerTarget, in.source ? in.source : lastSource, car_, s.assist, dt);
+                in.steerDeg = ci.steer * carRot / 2;
+            }
             ci.throttle = in.throttle; ci.brake = in.brake; ci.clutch = in.clutch;
             ci.shiftUp = in.shiftUp; ci.shiftDown = in.shiftDown;
+            bool autoShift = s.assist.autoShift == 1 || (s.assist.autoShift == 2 && !in.wheelBound);
+            if (autoShift && !autodrive_ && !paused_) ashift_.Update(car_, ci, dt);
             if (autodrive_) {
                 if (!ap_.Built(*track_)) ap_.Build(*track_, car_);
                 ci = ap_.Drive(car_, ci);
@@ -179,22 +223,63 @@ void Sim::Run() {
                 }
             }
 
-            // ---- lap timing ----
+            // ---- track limits: all four wheels beyond the white line + kerb (standard GT3 rule) ----
+            if (!paused) {
+                int out = 0;
+                for (int k = 0; k < 4; k++) {
+                    V3 wp = car_.pos + car_.rot.Rot(car_.w[k].hp);
+                    GroundHit wh = track_->Query(wp.x, wp.z, car_.w[k].hint);
+                    if (wh.seg < 0) { out++; continue; }
+                    const TrackPoint& tp = track_->pts[wh.seg];
+                    double edge = tp.halfWidth + (wh.t > 0 ? tp.kerbR : tp.kerbL);
+                    if (std::fabs(wh.t) > edge + 0.16) out++;   // tyre centre beyond the edge by ~half a tread
+                }
+                offT = out == 4 ? offT + dt : 0;
+                if (offT > 0.05 && !cutThisLap && lastS >= 0) {
+                    cutThisLap = true;
+                    std::lock_guard<std::mutex> g(stM_); st_.lapValid = false; st_.cuts++;
+                }
+            }
+            // ---- lap timing + delta ----
             double sNow = gh.s;
+            double lapT = simTime_ - lapStart;
             if (lastS >= 0) {
                 if (sNow > track_->length * 0.45 && sNow < track_->length * 0.55) halfway = true;
+                int bin = Clamp((int)(sNow / kBin), 0, nBins - 1);
+                if (std::fabs(sNow - lastS) < 50 && curTrace[bin] < 0 && (halfway || sNow < track_->length * 0.5)) curTrace[bin] = (float)lapT;
                 if (lastS > track_->length - 60 && sNow < 60) { // crossed the line
                     if (halfway) {
-                        double lap = simTime_ - lapStart;
+                        double lap = lapT;
                         std::lock_guard<std::mutex> g(stM_);
                         st_.lastLap = lap; st_.laps++;
+                        st_.lastLapValid = st_.lapValid;
+                        st_.newPb = false;
                         if (st_.lapValid && (st_.bestLap <= 0 || lap < st_.bestLap)) st_.bestLap = lap;
+                        if (st_.lapValid && !autodrive_ && (pb <= 0 || lap < pb)) {
+                            // fill bins the car skipped (fast / resets) by interpolation, then save
+                            std::vector<float> tr = curTrace; float prev = 0; int prevI = -1;
+                            for (int i = 0; i < nBins; i++) if (tr[i] >= 0) {
+                                for (int j = prevI + 1; j < i; j++) tr[j] = prev + (tr[i] - prev) * (float)(j - prevI) / (float)(i - prevI);
+                                prev = tr[i]; prevI = i;
+                            }
+                            for (int j = prevI + 1; j < nBins; j++) tr[j] = prev + ((float)lap - prev) * (float)(j - prevI) / (float)(nBins - prevI);
+                            pb = lap; pbTrace = tr; st_.pbLap = pb; st_.newPb = true;
+                            SaveBest(bestFile_, pb, pbTrace, kBin);
+                        }
                         st_.lapValid = true;
                     }
                     lapStart = simTime_; halfway = false; // a crossing without a full lap restarts the timer
+                    std::fill(curTrace.begin(), curTrace.end(), -1.f); cutThisLap = false;
+                    lapT = 0;
                 }
             } else lapStart = simTime_;
             lastS = sNow;
+            double delta = 0; bool haveDelta = false;
+            if (!pbTrace.empty() && (halfway || sNow < track_->length * 0.5)) {
+                double fb = Clamp(sNow / kBin, 0.0, nBins - 1.0); int b0 = (int)fb, b1 = std::min(b0 + 1, nBins - 1);
+                double ref = pbTrace[b0] + (pbTrace[b1] - pbTrace[b0]) * (fb - b0);
+                delta = lapT - ref; haveDelta = std::fabs(delta) < 60;
+            }
 
             // ---- force feedback ----
             double damp = 0;
@@ -239,7 +324,9 @@ void Sim::Run() {
                 st_.lapTime = simTime_ - lapStart; st_.trackS = sNow; st_.trackT = gh.t; st_.predictedLap = ap_.predictedLap; st_.predictedFullLap = ap_.predictedFullLap;
                 st_.autoTarget = ap_.target; st_.lineErr = ap_.lineErr;
                 st_.absLevel = s.absLevel; st_.tcLevel = s.tcLevel; st_.paused = paused;
-                st_.ffbDevice = input_.FfbName(); st_.haveFfb = input_.HaveFfb();
+                st_.delta = delta; st_.haveDelta = haveDelta; st_.offTrackT = offT;
+                st_.steerLimit = vsteer_.LockLimit(); st_.autoShiftOn = autoShift;
+                st_.ffbDevice = input_.FfbName(); st_.haveFfb = input_.FfbWheelPresent(); st_.ffbState = (int)input_.GetFfbState();
                 for (int k = 0; k < 4; k++) {
                     const Wheel& w = car_.w[k];
                     st_.fz[k] = w.fz; st_.slipAngle[k] = w.alphaDeg; st_.slipRatio[k] = w.kappa; st_.rho[k] = w.rho;

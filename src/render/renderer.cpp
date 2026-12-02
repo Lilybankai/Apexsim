@@ -4,6 +4,7 @@
 #include <wincodec.h>
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
 #include "../core/ini.h"
 
 #define SAFE_RELEASE(x) do { if (x) { (x)->Release(); (x) = nullptr; } } while (0)
@@ -107,15 +108,18 @@ Quality Quality::Preset(int p) {
         case 0: // Low: GTX 1660 class at 1080p
             q.msaa = 2; q.shadowRes = 1024; q.cascades = 2; q.shadowDist = 110; q.pcfTaps = 4; q.pcss = false;
             q.cockpitShadowRes = 1024; q.mirrorW = 320; q.mirrorH = 112; q.mirrorEvery = 2; q.mirrorDist = 180;
-            q.vegDensity = 0.45f; q.vegDist = 900; q.grassDist = 0; q.aniso = 4; q.bloom = true; q.cloudShadows = false; break;
+            q.vegDensity = 0.45f; q.vegDist = 900; q.grassDist = 0; q.aniso = 4; q.bloom = true; q.cloudShadows = false;
+            q.vegLod0 = 18; q.vegLod1 = 60; q.vegImp = 120; break;
         case 1: // Medium
             q.msaa = 4; q.shadowRes = 2048; q.cascades = 3; q.shadowDist = 160; q.pcfTaps = 8; q.pcss = false;
             q.cockpitShadowRes = 1024; q.mirrorW = 400; q.mirrorH = 140; q.mirrorEvery = 1; q.mirrorDist = 250;
-            q.vegDensity = 0.7f; q.vegDist = 1200; q.grassDist = 30; q.aniso = 8; break;
+            q.vegDensity = 0.7f; q.vegDist = 1200; q.grassDist = 30; q.aniso = 8;
+            q.vegLod0 = 24; q.vegLod1 = 80; q.vegImp = 160; break;
         case 3: // Ultra
             q.msaa = 4; q.shadowRes = 3072; q.cascades = 4; q.shadowDist = 260; q.pcfTaps = 16; q.pcss = true;
             q.cockpitShadowRes = 2048; q.mirrorW = 576; q.mirrorH = 200; q.mirrorEvery = 1; q.mirrorDist = 400;
-            q.vegDensity = 1.0f; q.vegDist = 1800; q.grassDist = 60; q.aniso = 8; break;
+            q.vegDensity = 1.0f; q.vegDist = 1800; q.grassDist = 60; q.aniso = 8;
+            q.vegLod0 = 36; q.vegLod1 = 120; q.vegImp = 240; break;
         default: // High
             q.preset = 2; break;
     }
@@ -140,6 +144,7 @@ bool Renderer::Init(HWND hwnd, const Quality& q, int offW, int offH) {
     if (SUCCEEDED(dev_->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS3, &o3, sizeof o3))) multiView_ = o3.VPAndRTArrayIndexFromAnyShaderFeedingRasterizer != FALSE;
     IDXGIDevice* dd = nullptr; dev_->QueryInterface(&dd);
     IDXGIAdapter* ad = nullptr; dd->GetAdapter(&ad);
+    { DXGI_ADAPTER_DESC adesc{}; if (SUCCEEDED(ad->GetDesc(&adesc))) { for (wchar_t* c = adesc.Description; *c; c++) adapter_ += (*c < 128 ? (char)*c : '?'); vramMB_ = adesc.DedicatedVideoMemory >> 20; } }
     IDXGIFactory2* fac = nullptr; ad->GetParent(__uuidof(IDXGIFactory2), (void**)&fac);
     IDXGIFactory5* f5 = nullptr;
     if (SUCCEEDED(fac->QueryInterface(&f5))) { BOOL t = FALSE; f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &t, sizeof t); tearing_ = t; f5->Release(); }
@@ -185,6 +190,10 @@ bool Renderer::Init(HWND hwnd, const Quality& q, int offW, int offH) {
     sm.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR; sm.AddressU = sm.AddressV = sm.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     dev_->CreateSamplerState(&sm, &sampClamp_);
     sm.AddressU = D3D11_TEXTURE_ADDRESS_WRAP; dev_->CreateSamplerState(&sm, &sampSky_);
+    {   // anisotropic + clamp: the live car screens (atlas with mips, seen at an angle)
+        D3D11_SAMPLER_DESC sa{}; sa.Filter = D3D11_FILTER_ANISOTROPIC; sa.MaxAnisotropy = 8; sa.MaxLOD = D3D11_FLOAT32_MAX;
+        sa.AddressU = sa.AddressV = sa.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP; dev_->CreateSamplerState(&sa, &sampAniClamp_);
+    }
     sm.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT; sm.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP; dev_->CreateSamplerState(&sm, &sampPoint_);
     sm.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT; sm.ComparisonFunc = D3D11_COMPARISON_LESS_EQUAL;
     sm.AddressU = sm.AddressV = sm.AddressW = D3D11_TEXTURE_ADDRESS_BORDER; sm.BorderColor[0] = sm.BorderColor[1] = sm.BorderColor[2] = sm.BorderColor[3] = 1;
@@ -224,12 +233,12 @@ bool Renderer::Init(HWND hwnd, const Quality& q, int offW, int offH) {
     }
     // live display atlas: ImGui writes gamma-space values (UNORM RTV), materials read it linearised (SRGB SRV)
     {
-        D3D11_TEXTURE2D_DESC td{}; td.Width = 1024; td.Height = 512; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
-        td.SampleDesc.Count = 1; td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        D3D11_TEXTURE2D_DESC td{}; td.Width = kDispW; td.Height = kDispH; td.MipLevels = 0; td.ArraySize = 1; td.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        td.SampleDesc.Count = 1; td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE; td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
         dev_->CreateTexture2D(&td, nullptr, &dispTex_);
         D3D11_RENDER_TARGET_VIEW_DESC rv{}; rv.Format = DXGI_FORMAT_R8G8B8A8_UNORM; rv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
         dev_->CreateRenderTargetView(dispTex_, &rv, &dispRtv_);
-        D3D11_SHADER_RESOURCE_VIEW_DESC sv{}; sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB; sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; sv.Texture2D.MipLevels = 1;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv{}; sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB; sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; sv.Texture2D.MipLevels = (UINT)-1;
         dev_->CreateShaderResourceView(dispTex_, &sv, &dispSrv_);
         float c[4] = {0, 0, 0, 1}; ctx_->ClearRenderTargetView(dispRtv_, c);
     }
@@ -239,7 +248,34 @@ bool Renderer::Init(HWND hwnd, const Quality& q, int offW, int offH) {
     return CreateTargets();
 }
 
+// Shader cache: compiled blobs keyed by a hash of every shader source file + entry point + variant, stored in
+// shadercache next to the exe. A first start compiles (several seconds); later starts load in milliseconds.
+static uint64_t Fnv(const void* d, size_t n, uint64_t h = 1469598103934665603ull) {
+    const uint8_t* p = (const uint8_t*)d; for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; } return h;
+}
+static uint64_t ShaderSourceHash() {
+    uint64_t h = 1469598103934665603ull;
+    WIN32_FIND_DATAA fd; std::string dir = DataDir() + "shaders\\";
+    std::vector<std::string> names;
+    HANDLE f = FindFirstFileA((dir + "*.hlsl*").c_str(), &fd);
+    if (f != INVALID_HANDLE_VALUE) { do names.push_back(fd.cFileName); while (FindNextFileA(f, &fd)); FindClose(f); }
+    std::sort(names.begin(), names.end());
+    for (auto& n : names) {
+        h = Fnv(n.data(), n.size(), h);
+        if (FILE* fp = fopen((dir + n).c_str(), "rb")) { char b[8192]; size_t k; while ((k = fread(b, 1, sizeof b, fp)) > 0) h = Fnv(b, k, h); fclose(fp); }
+    }
+    return h;
+}
+
 bool Renderer::Compile(const std::string& file, const char* entry, const char* target, ID3DBlob** out, bool mv) {
+    char key[160]; snprintf(key, sizeof key, "%016llx_%s_%s_%s_%d.cso", (unsigned long long)shaderHash_, file.c_str(), entry, target, mv ? 1 : 0);
+    std::string cdir = UserDir() + "shadercache\\", cpath = cdir + key;
+    if (FILE* fp = fopen(cpath.c_str(), "rb")) {
+        fseek(fp, 0, SEEK_END); long n = ftell(fp); fseek(fp, 0, SEEK_SET);
+        if (n > 0 && SUCCEEDED(D3DCreateBlob((SIZE_T)n, out)) && fread((*out)->GetBufferPointer(), 1, (size_t)n, fp) == (size_t)n) { fclose(fp); return true; }
+        if (*out) { (*out)->Release(); *out = nullptr; }
+        fclose(fp);
+    }
     std::string path = DataDir() + "shaders\\" + file;
     std::wstring wp(path.begin(), path.end());
     ID3DBlob* errs = nullptr;
@@ -251,10 +287,27 @@ bool Renderer::Compile(const std::string& file, const char* entry, const char* t
         SAFE_RELEASE(errs); return false;
     }
     SAFE_RELEASE(errs);
+    CreateDirectoryA(cdir.c_str(), nullptr);
+    std::string tmp = cpath + ".tmp";
+    if (FILE* fp = fopen(tmp.c_str(), "wb")) {
+        bool ok = fwrite((*out)->GetBufferPointer(), 1, (*out)->GetBufferSize(), fp) == (*out)->GetBufferSize();
+        fclose(fp);
+        if (ok) MoveFileExA(tmp.c_str(), cpath.c_str(), MOVEFILE_REPLACE_EXISTING); else DeleteFileA(tmp.c_str());
+    }
     return true;
 }
 
 bool Renderer::ReloadShaders() {
+    shaderHash_ = ShaderSourceHash();
+    {   // drop cache entries of older shader sources
+        char pre[24]; snprintf(pre, sizeof pre, "%016llx_", (unsigned long long)shaderHash_);
+        std::string cdir = UserDir() + "shadercache\\";
+        WIN32_FIND_DATAA fd; HANDLE f = FindFirstFileA((cdir + "*.cso").c_str(), &fd);
+        if (f != INVALID_HANDLE_VALUE) {
+            do if (strncmp(fd.cFileName, pre, 17) != 0) DeleteFileA((cdir + fd.cFileName).c_str()); while (FindNextFileA(f, &fd));
+            FindClose(f);
+        }
+    }
     struct Job { const char* file; const char* entry; const char* tgt; bool mv; ID3DBlob* blob = nullptr; };
     std::vector<Job> jobs = {
         {"lit.hlsl", "VSMain", "vs_5_0", false}, {"lit.hlsl", "VSMain", "vs_5_0", true}, {"lit.hlsl", "PSMain", "ps_5_0", false},
@@ -397,8 +450,9 @@ void Renderer::Resize(int w, int h) {
     if (!offscreen_) { w_ = w; h_ = h; }
     ctx_->OMSetRenderTargets(0, nullptr, nullptr);
     ReleaseTargets();
-    sc_->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
-    CreateTargets();
+    HRESULT hr = sc_->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) { deviceLost_ = true; return; }
+    if (!CreateTargets()) deviceLost_ = true;
 }
 
 void Renderer::Shutdown() {
@@ -420,7 +474,7 @@ void Renderer::Shutdown() {
     SAFE_RELEASE(cbFrame_); SAFE_RELEASE(cbView_); SAFE_RELEASE(cbObj_); SAFE_RELEASE(cbPost_); SAFE_RELEASE(cbRing_); SAFE_RELEASE(ctx1_);
     SAFE_RELEASE(rs_); SAFE_RELEASE(rsShadow_); SAFE_RELEASE(rsNoMs_);
     SAFE_RELEASE(dsLess_); SAFE_RELEASE(dsOff_); SAFE_RELEASE(dsSky_); SAFE_RELEASE(dsNoWrite_); SAFE_RELEASE(dsShadow_);
-    SAFE_RELEASE(sampWrap_); SAFE_RELEASE(sampClamp_); SAFE_RELEASE(sampCmp_); SAFE_RELEASE(sampPoint_); SAFE_RELEASE(sampSky_);
+    SAFE_RELEASE(sampWrap_); SAFE_RELEASE(sampClamp_); SAFE_RELEASE(sampCmp_); SAFE_RELEASE(sampPoint_); SAFE_RELEASE(sampSky_); SAFE_RELEASE(sampAniClamp_);
     SAFE_RELEASE(blendOff_); SAFE_RELEASE(blendA2C_); SAFE_RELEASE(blendPremul_); SAFE_RELEASE(blendAdd_);
     for (int i = 0; i < kTq; i++) { SAFE_RELEASE(tqDisjoint_[i]); for (int j = 0; j < kTs; j++) SAFE_RELEASE(tq_[i][j]); }
     SAFE_RELEASE(sc_); SAFE_RELEASE(ctx_); SAFE_RELEASE(dev_);
@@ -489,7 +543,7 @@ int Renderer::CreateInstances(const std::vector<Instance>& in, double cell, floa
         size_t e = k; InstChunk c{(uint32_t)sorted.size(), 0, {{1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}}};
         while (e < key.size() && key[e].first == key[k].first) {
             const Instance& I = in[key[e].second]; sorted.push_back(I);
-            float r = radius * I.scale, h = height * I.scale;
+            float r = radius * I.scale + 1.0f, h = height * I.scale + 1.0f;   // + wind sway / leaf-card margin: no edge-of-screen pops
             c.box.mn.x = std::min(c.box.mn.x, I.pos.x - r); c.box.mn.y = std::min(c.box.mn.y, I.pos.y - r * 0.2f); c.box.mn.z = std::min(c.box.mn.z, I.pos.z - r);
             c.box.mx.x = std::max(c.box.mx.x, I.pos.x + r); c.box.mx.y = std::max(c.box.mx.y, I.pos.y + h); c.box.mx.z = std::max(c.box.mx.z, I.pos.z + r);
             e++;
@@ -553,14 +607,39 @@ void Renderer::ExpandInstanced() {
             double dx = std::max({(double)c.box.mn.x - eye.x, 0.0, eye.x - (double)c.box.mx.x});
             double dz = std::max({(double)c.box.mn.z - eye.z, 0.0, eye.z - (double)c.box.mx.z});
             double d = std::sqrt(dx * dx + dz * dz);
+            static const bool noXfade = [] { const char* e = std::getenv("APEXSIM_VEGDBG"); return e && (std::atoi(e) & 256); }();   // profiling / A-B
+            const bool xfade = p.lods[0].mat.id != MAT_GRASSBLADE && !noXfade;
+            if (!xfade) {
+                for (int l = 0; l < p.n; l++) {
+                    if (d < p.lods[l].maxDist) {
+                        if (p.lods[l].mesh < 0 || !meshes_[p.lods[l].mesh].vb) break;
+                        Item it; it.mesh = p.lods[l].mesh; it.world = M4::Identity(); it.mat = p.lods[l].mat; it.flags = p.lods[l].flags;
+                        it.inst = p.set; it.instFirst = c.first; it.instCount = c.count; it.identity = true; it.ibox = c.box;
+                        items_.push_back(it);
+                        break;
+                    }
+                }
+                continue;
+            }
+            // Per-instance LOD selection with a dithered crossfade (vertex.hlsli): every LOD whose distance range
+            // (plus half the fade band) overlaps this chunk's distance range is drawn; instances outside their
+            // LOD's range collapse in the vertex shader. No more whole-chunk pops at the LOD distances.
+            double fx = std::max(std::fabs((double)c.box.mn.x - eye.x), std::fabs((double)c.box.mx.x - eye.x));
+            double fz = std::max(std::fabs((double)c.box.mn.z - eye.z), std::fabs((double)c.box.mx.z - eye.z));
+            double dFar = std::sqrt(fx * fx + fz * fz);
+            float lo = 0;
             for (int l = 0; l < p.n; l++) {
-                if (d < p.lods[l].maxDist) {
-                    if (p.lods[l].mesh < 0 || !meshes_[p.lods[l].mesh].vb) break;
+                float hi = p.lods[l].maxDist;
+                float fLo = lo > 0 ? std::clamp(lo * 0.15f, 4.0f, 30.0f) : 0.0f, fHi = std::clamp(hi * 0.15f, 4.0f, 30.0f);
+                if (p.lods[l].mesh < 0 || !meshes_[p.lods[l].mesh].vb) break;
+                if (dFar >= lo - fLo * 0.5 && d <= hi + fHi * 0.5) {
                     Item it; it.mesh = p.lods[l].mesh; it.world = M4::Identity(); it.mat = p.lods[l].mat; it.flags = p.lods[l].flags;
+                    // matP: near edge, far edge, near fade width, far fade width (the same width on both sides of an edge)
+                    it.mat.p0 = lo; it.mat.p1 = hi; it.mat.p2 = fLo; it.mat.p3 = fHi;
                     it.inst = p.set; it.instFirst = c.first; it.instCount = c.count; it.identity = true; it.ibox = c.box;
                     items_.push_back(it);
-                    break;
                 }
+                lo = hi;
             }
         }
     }
@@ -874,6 +953,7 @@ void Renderer::DrawRecords(Pass& p, std::vector<Rec>& recs, int view) {
 void Renderer::SkyPass() {
     ID3D11ShaderResourceView* nulls[16] = {};
     ctx_->PSSetShaderResources(0, 16, nulls);
+    ctx_->VSSetShaderResources(2, 1, nulls);
     ctx_->OMSetRenderTargets(1, &skyRtv_, nullptr);
     D3D11_VIEWPORT vp{0, 0, 256, 128, 0, 1}; ctx_->RSSetViewports(1, &vp);
     ctx_->RSSetState(rsNoMs_); ctx_->OMSetDepthStencilState(dsOff_, 0);
@@ -935,8 +1015,8 @@ void Renderer::End() {
 
     ID3D11Buffer* cbs[4] = {cbFrame_, cbView_, cbObj_, cbPost_};
     ctx_->VSSetConstantBuffers(0, 4, cbs); ctx_->PSSetConstantBuffers(0, 4, cbs);
-    ID3D11SamplerState* ss[5] = {sampWrap_, sampClamp_, sampCmp_, sampPoint_, sampSky_};
-    ctx_->VSSetSamplers(0, 5, ss); ctx_->PSSetSamplers(0, 5, ss);
+    ID3D11SamplerState* ss[6] = {sampWrap_, sampClamp_, sampCmp_, sampPoint_, sampSky_, sampAniClamp_};
+    ctx_->VSSetSamplers(0, 6, ss); ctx_->PSSetSamplers(0, 6, ss);
     ctx_->VSSetShaderResources(8, 1, &noiseSrv_);
 
     // ---- sky LUT + irradiance ----
@@ -964,6 +1044,7 @@ void Renderer::End() {
     // ---- bind lighting resources for the lit passes ----
     ID3D11ShaderResourceView* lightSrv[7] = {csmSrv_, cpSrv_, skySrv_, irrSrv_, dispSrv_, nullptr, nullptr};
     ctx_->PSSetShaderResources(0, 7, lightSrv);
+    ctx_->VSSetShaderResources(2, 1, &skySrv_);   // per-vertex aerial perspective (lit.hlsl)
     float clear[4] = {0, 0, 0, 0};
     float bf[4] = {0, 0, 0, 0};
     auto drawSky = [&](Pass& p) {
@@ -1000,13 +1081,28 @@ void Renderer::End() {
 
     // ---- main views ----
     // dynamic resolution from the measured GPU time
-    if (q_.dynRes && gpu_.total > 0) {
-        double target = 1000.0 / std::max(30.0f, q_.dynTargetFps) * 0.92;
-        double ratio = target / gpu_.total;
-        float want = (float)Clamp(resScale_ * std::sqrt(ratio), 0.6, 1.0);
-        resScale_ += (want - resScale_) * 0.08f;
-        resScale_ = std::floor(resScale_ * 100) / 100;
-    } else if (!q_.dynRes) resScale_ = Clamp(q_.resScale, 0.5f, 1.0f);
+    // Controller: GPU cost ~ pixels ~ scale^2. Smoothed GPU time (new samples only, the timer lags a few
+    // frames) against ~90 % of the frame budget; drops fast on spikes, climbs back slowly, 0.02 steps with
+    // hysteresis (no hunting), a few frames between changes so the timer sees the effect of the last one.
+    if (q_.dynRes) {
+        if (gpuSample_) {
+            gpuSample_ = false;
+            double budget = 1000.0 / std::max(30.0f, q_.dynTargetFps) * 0.90;
+            double g = gpu_.total;
+            dynEma_ = dynEma_ <= 0 ? g : dynEma_ + (g - dynEma_) * 0.15;
+            if (dynHold_ > 0) dynHold_--;
+            else {
+                // GPU time at full res (pixels scale with scale^2; ~15 % of the cost does not scale)
+                double s2 = (double)resScale_ * resScale_;
+                double full = dynEma_ / (0.15 + 0.85 * s2);
+                double want = std::sqrt(Clamp((budget / full - 0.15) / 0.85, 0.25, 1.0));
+                want = Clamp(want, 0.6, 1.0);
+                bool spike = g > budget * 1.35 && resScale_ > 0.6f;
+                if (spike || want < resScale_ - 0.03) { resScale_ = (float)std::max(0.6, std::round((spike ? std::min(want, resScale_ - 0.06) : want) * 50) / 50); dynHold_ = 6; dynEma_ = 0; }
+                else if (want > resScale_ + 0.05) { resScale_ = (float)std::min(1.0, resScale_ + 0.02); dynHold_ = 10; dynEma_ = 0; }
+            }
+        }
+    } else resScale_ = Clamp(q_.resScale, 0.5f, 1.0f);
     main.kind = PASS_MAIN;
     for (const View& v : fp_.views) {
         ViewGpu g{}; g.viewProj = v.viewProj; g.invViewProj = Inverse(v.viewProj); g.eye = ToF4(v.eye);
@@ -1108,12 +1204,67 @@ void Renderer::UpdateTimers() {
     gpu_.sky = ms(0, 1); gpu_.shadows = ms(1, 2); gpu_.mirrors = ms(2, 3); gpu_.main = ms(3, 4);
     double tone = offscreen_ ? ms(5, 6) : 0.04 * (w_ * (double)h_) / 1e6;
     gpu_.post = ms(4, 5) + tone; gpu_.total = ms(0, 5) + tone;
+    gpuSample_ = true;
 }
 
 void Renderer::BindBackBuffer() {
     ctx_->OMSetRenderTargets(1, &bbRtv_, nullptr);
     D3D11_VIEWPORT full{0, 0, (float)winW_, (float)winH_, 0, 1};
     ctx_->RSSetViewports(1, &full);
+}
+
+// Mirror atlas (R11G11B10 HDR) -> PNG with a simple tone curve, for tests. Returns the fraction of
+// "road-like" pixels (grey, low saturation, darker than the sky) in the lower and upper half of each slot.
+static float UF(uint32_t bits, int mbits) {
+    uint32_t e = bits >> mbits, m = bits & ((1u << mbits) - 1);
+    if (e == 0) return (float)m / (1 << mbits) * std::pow(2.0f, -14.0f);
+    if (e == 31) return 65504.0f;
+    return (1.0f + (float)m / (1 << mbits)) * std::pow(2.0f, (float)e - 15.0f);
+}
+bool Renderer::SaveMirrorAtlas(const std::wstring& path, float stats[3][2]) {
+    if (!mirTex_) return false;
+    D3D11_TEXTURE2D_DESC td; mirTex_->GetDesc(&td);
+    td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ; td.MiscFlags = 0;
+    ID3D11Texture2D* st = nullptr; dev_->CreateTexture2D(&td, nullptr, &st);
+    if (!st) return false;
+    ctx_->CopyResource(st, mirTex_);
+    D3D11_MAPPED_SUBRESOURCE ms; bool ok = false;
+    if (SUCCEEDED(ctx_->Map(st, 0, D3D11_MAP_READ, 0, &ms))) {
+        std::vector<uint8_t> buf((size_t)td.Width * td.Height * 4);
+        int cnt[3][2] = {}, tot[3][2] = {};
+        const float k = (float)(fp_.exposure * 0.35);
+        for (UINT y = 0; y < td.Height; y++) {
+            const uint32_t* src = (const uint32_t*)((const uint8_t*)ms.pData + (size_t)y * ms.RowPitch);
+            for (UINT x = 0; x < td.Width; x++) {
+                uint32_t v = src[x];
+                float r = UF(v & 0x7FF, 6), g = UF((v >> 11) & 0x7FF, 6), b = UF((v >> 22) & 0x3FF, 5);
+                float c[3] = {r * k, g * k, b * k};
+                uint8_t* d = &buf[((size_t)y * td.Width + x) * 4];
+                for (int j = 0; j < 3; j++) d[2 - j] = (uint8_t)(255.0f * std::pow(c[j] / (1 + c[j]), 1 / 2.2f));
+                d[3] = 255;
+                int slot = std::min(2, (int)(x / std::max(1, mirW_))), half = y < td.Height / 2 ? 1 : 0;
+                float mx = std::max({r, g, b}), mn = std::min({r, g, b});
+                bool sky = b > r * 1.15f && b > g * 1.02f && mx > 0.05f;           // bluish and bright
+                bool ground = !sky && mx > 1e-4f && (mx - mn) / mx < 0.45f;           // greyish road / wall / terrain
+                tot[slot][half]++; if (ground) cnt[slot][half]++;
+            }
+        }
+        if (stats) for (int s = 0; s < 3; s++) for (int h = 0; h < 2; h++) stats[s][h] = tot[s][h] ? (float)cnt[s][h] / tot[s][h] : 0;
+        ctx_->Unmap(st, 0);
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        IWICImagingFactory* f = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f)))) {
+            IWICStream* s = nullptr; IWICBitmapEncoder* e = nullptr; IWICBitmapFrameEncode* fr = nullptr;
+            f->CreateStream(&s); s->InitializeFromFilename(path.c_str(), GENERIC_WRITE);
+            f->CreateEncoder(GUID_ContainerFormatPng, nullptr, &e); e->Initialize(s, WICBitmapEncoderNoCache);
+            e->CreateNewFrame(&fr, nullptr); fr->Initialize(nullptr); fr->SetSize(td.Width, td.Height);
+            WICPixelFormatGUID pf = GUID_WICPixelFormat32bppBGRA; fr->SetPixelFormat(&pf);
+            ok = SUCCEEDED(fr->WritePixels(td.Height, td.Width * 4, (UINT)buf.size(), buf.data()));
+            fr->Commit(); e->Commit(); fr->Release(); e->Release(); s->Release(); f->Release();
+        }
+    }
+    st->Release();
+    return ok;
 }
 
 bool Renderer::SaveScreenshot(const std::wstring& path) {
@@ -1158,5 +1309,6 @@ void Renderer::Present(bool vsync) {
     if (offscreen_) {
         float c[4] = {0.02f, 0.02f, 0.03f, 1}; ctx_->ClearRenderTargetView(bbRtv_, c);
     }
-    sc_->Present(vsync ? 1 : 0, (!vsync && tearing_) ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    HRESULT hr = sc_->Present(vsync ? 1 : 0, (!vsync && tearing_) ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) deviceLost_ = true;
 }

@@ -684,13 +684,15 @@ void Vegetation::Draw(Renderer& r) {
             float farD = vd * dm;
             if (k == MESH_S) farD = std::min(farD, 260.0f);
             if (b == BAND_NEAR) {
-                L[nl++] = {lod_[k][0], k == MESH_S ? 20.0f : 30.0f, fol, fl};
-                L[nl++] = {lod_[k][1], k == MESH_S ? 70.0f : 100.0f, fol, fl};
+                L[nl++] = {lod_[k][0], k == MESH_S ? q.vegLod0 * 0.67f : q.vegLod0, fol, fl};
+                L[nl++] = {lod_[k][1], k == MESH_S ? q.vegLod1 * 0.7f : q.vegLod1, fol, fl};
             } else if (b == BAND_MID) {
-                L[nl++] = {lod_[k][1], 30.0f, fol, fl};
+                L[nl++] = {lod_[k][1], q.vegLod0, fol, fl};
             }
             if (!(dbg & 64)) {
-                float d2 = b == BAND_NEAR ? 200.0f : (b == BAND_MID ? 120.0f : 0.0f);
+                static const float impOv = [] { const char* e = std::getenv("APEXSIM_VEGIMP"); return e ? (float)std::atof(e) : 0.0f; }();   // profiling override (m)
+                const float vImp = impOv > 0 ? impOv : q.vegImp;
+                float d2 = b == BAND_NEAR ? vImp : (b == BAND_MID ? vImp * 0.6f : 0.0f);
                 if (k == MESH_S) d2 = farD;
                 if (d2 > 0) L[nl++] = {lod_[k][2], std::min(d2, farD), imp, fl};
                 if (d2 < farD) L[nl++] = {lod_[k][3], farD, imp, fl};

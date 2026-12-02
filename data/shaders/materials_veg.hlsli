@@ -61,7 +61,8 @@ void VegLeaves(inout Surface s, float3 wp, float3 uva, float4 vcol, float4 instD
     float2 auv = LeafCardUV(uva.xy);
     float4 c = leafCardTex.Sample(sWrap, auv);
     float a = LeafAlpha(c.a, auv, instD.y);
-    clip(a - 0.2);                       // fully transparent: skip the lighting
+    // skip the lighting where the sharpened alpha-to-coverage (lit.hlsl) would cover no sample anyway
+    clip(a - max(0.2, 0.38 - 0.5 * fwidth(a)));
     // per-tree hue: blue-grey .. olive; tint (instD.x) = darker / lighter trees
     float hue = frac(instD.y * 3.71);
     float3 tone = lerp(float3(0.90, 1.0, 1.06), float3(1.06, 1.02, 0.84), hue);

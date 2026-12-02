@@ -129,12 +129,11 @@ void MatPlastic(inout Surface s, float3 wp, float3 uva) {
 }
 
 // ---------------- screens: matP = uv rect (u0, v0, u1, v1) in the display atlas; emissive brightness = params.z
-float3 DisplaySample(float2 uv) { return displayTex.SampleLevel(sClamp, uv, 0).rgb; }
+SamplerState sAniClamp : register(s5);
+float3 DisplaySample(float2 uv) { return displayTex.SampleBias(sAniClamp, uv, -0.5).rgb; }   // mipped 2x atlas, slightly sharp
 void MatScreen(inout Surface s, float3 wp, float3 uva) {
     float2 uv = lerp(matP.xy, matP.zw, saturate(uva.xy));
-    // the atlas has no mips: 4 taps over the pixel footprint when minified
-    float2 dx = ddx(uv) * 0.35, dy = ddy(uv) * 0.35;
-    float3 c = 0.25 * (DisplaySample(uv + dx + dy) + DisplaySample(uv + dx - dy) + DisplaySample(uv - dx + dy) + DisplaySample(uv - dx - dy));
+    float3 c = DisplaySample(uv);
     s.albedo = 0.004; s.rough = 0.06; s.spec = 1; s.metal = 0;   // glossy cover glass
     s.emissive = (c + 0.002) * params.z;                        // + LCD black-level glow
     CabinBoost(s, wp, uva.z);

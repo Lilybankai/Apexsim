@@ -1,0 +1,15 @@
+LICENCE NOTE - local-only third-party assets
+============================================
+
+Car model (data\cars\bmw_m4_gt3\model\, from M6 onwards):
+  Third-party model, licensed Creative Commons Attribution-NonCommercial-ShareAlike
+  (CC BY-NC-SA). Attribution and the exact licence version are in the files that came with the
+  model (keep them in this folder). It depicts a real, trademarked car: personal, non-commercial
+  demo use only.
+
+Recorded engine sound (data\sounds\):
+  Derived locally from an onboard recording that is not owned by the APEXSIM author.
+  Local use only; never distribute.
+
+None of this material may be committed to the APEXSIM repository (.gitignore excludes
+data\sounds\ and data\cars\*\model\) or included in the public package.

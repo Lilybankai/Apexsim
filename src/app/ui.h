@@ -12,6 +12,8 @@ struct UiContext {
     bool triple = false;
     bool audioRunning = false;          // an audio device is open
     bool showPanels = false;
+    bool hudOn = true, hudDelta = true, menuOpen = false;
+    double hintUntil = 12;              // ImGui time until which the key hint is shown
     bool settingsChanged = false;       // UI edited settings this frame
     bool reloadShaders = false;
     bool qualityChanged = false;        // graphics preset / resolution settings edited (renderer targets rebuilt)
@@ -19,6 +21,9 @@ struct UiContext {
     std::string renderError;
 };
 
+struct ImFont;
 void UiInitFonts();
+ImFont* UiFontBig();   // 72 px semibold (null if the system font is missing)
+ImFont* UiFontMid();   // 30 px semibold
 void UiDrawHud(UiContext& c, const SimStatus& st);
 void UiDrawPanels(UiContext& c, const SimStatus& st);

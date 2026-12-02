@@ -1,5 +1,8 @@
-// APEXSIM entry point: window, frame loop, cockpit camera + triple-screen projection.
+// APEXSIM entry point: window, frame loop, cockpit camera + triple-screen projection, menus, robustness.
 #include <windows.h>
+#include <dbt.h>
+#include <csignal>
+#include <exception>
 
 #include "imgui.h"
 #include "imgui_impl_win32.h"
@@ -8,10 +11,13 @@
 #include "../render/scene.h"
 #include "../sim/sim.h"
 #include "../core/ini.h"
+#include "../core/log.h"
 #include "ui.h"
+#include "menu.h"
 #include "displays.h"
 #include "../audio/audio.h"
 #include <algorithm>
+#include <new>
 #include <vector>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
@@ -19,17 +25,34 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 static Renderer gR;
 static bool gResize = false; static int gW = 0, gH = 0;
 static bool gQuit = false;
+static bool gDevicesChanged = false, gDisplayChanged = false;
+
+// ---- crash safety: whatever happens, the wheel must not be left with a force applied ----
+static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
+    Input::EmergencyStop();
+    Log("CRASH: exception 0x%08lX at %p - force feedback zeroed", ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0,
+        ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionAddress : nullptr);
+    LogClose();
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+static void OnTerminate() { Input::EmergencyStop(); Log("CRASH: std::terminate - force feedback zeroed"); LogClose(); _exit(3); }
+static void OnSignal(int sig) { Input::EmergencyStop(); Log("CRASH: signal %d - force feedback zeroed", sig); LogClose(); _exit(3); }
+static void OnPureCall() { Input::EmergencyStop(); Log("CRASH: pure virtual call - force feedback zeroed"); LogClose(); _exit(3); }
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (ImGui_ImplWin32_WndProcHandler(h, m, w, l)) return 1;
     switch (m) {
         case WM_SIZE: if (w != SIZE_MINIMIZED) { gW = LOWORD(l); gH = HIWORD(l); gResize = true; } return 0;
         case WM_SYSCOMMAND: if ((w & 0xfff0) == SC_KEYMENU) return 0; break;
+        case WM_DEVICECHANGE: if (w == DBT_DEVNODES_CHANGED || w == DBT_DEVICEARRIVAL || w == DBT_DEVICEREMOVECOMPLETE) gDevicesChanged = true; break;
+        case WM_DISPLAYCHANGE: gDisplayChanged = true; break;
+        case WM_ENDSESSION: if (w) Input::EmergencyStop(); return 0;
         case WM_CLOSE: gQuit = true; return 0;
         case WM_DESTROY: PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(h, m, w, l);
 }
+
 
 // ------------------------------------------------------------------------------------------------
 // Screen geometry -> views. Eye space: X right, Y up, Z forward (head frame).
@@ -139,15 +162,61 @@ static void SetFullscreen(HWND hwnd, bool fs) {
     }
 }
 
+// Required data files: a clear message instead of a crash or a black screen when the folder is incomplete.
+static bool CheckData(std::string& missing) {
+    const char* req[] = {"shaders\\common.hlsli", "shaders\\lit.hlsl", "shaders\\shadow.hlsl", "shaders\\sky.hlsl", "shaders\\post.hlsl",
+                         "shaders\\lighting.hlsli", "shaders\\materials.hlsli", "shaders\\materials_car.hlsli", "shaders\\materials_veg.hlsli",
+                         "shaders\\vertex.hlsli", "tracks\\bathurst\\track.csv"};   // car.ini is optional (built-in defaults)
+    std::string dd = DataDir();
+    for (const char* r : req)
+        if (GetFileAttributesA((dd + r).c_str()) == INVALID_FILE_ATTRIBUTES) missing += std::string("  data\\") + r + "\n";
+    return missing.empty();
+}
+
+static std::string WindowsVersion() {
+    typedef LONG(WINAPI * RtlGetVersionFn)(OSVERSIONINFOW*);
+    OSVERSIONINFOW v{}; v.dwOSVersionInfoSize = sizeof v;
+    if (HMODULE nt = GetModuleHandleW(L"ntdll.dll"))
+        if (auto f = (RtlGetVersionFn)GetProcAddress(nt, "RtlGetVersion")) f(&v);
+    char b[64]; snprintf(b, sizeof b, "Windows %lu.%lu build %lu", v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber);
+    return b;
+}
+
+static void LogSettings(const AppSettings& s) {
+    const DisplaySettings& d = s.disp;
+    Log("settings: layout %d, screen %.1f x %.1f cm, eye %.0f cm, bezel %.1f cm, side %.1f deg, fov scale %.2f, fullscreen %d, vsync %d",
+        d.mode, d.screenWidthCm, d.screenHeightCm, d.distanceCm, d.bezelCm, d.sideAngleDeg, d.fovScale, (int)d.fullscreen, (int)d.vsync);
+    Log("settings: quality %d, dynamic res %d (target %.0f fps), res scale %.2f, fps goal %.0f, virtual dash %d (%.0f cm), hud %d, tod %d",
+        d.quality, (int)d.dynRes, d.dynTargetFps, d.resScale, d.fpsTarget, d.virtualDash, d.virtualDashCm, d.hud, d.timeOfDay);
+    Log("settings: ffb %s gain %.2f ref %.1f Nm dir %d, wheelbase rotation %.0f, steer bound %d (%s), throttle %d, brake %d, assists sens %.2f cs %.2f autoshift %d, abs %d tc %d, setupDone %d",
+        s.ffb.enabled ? "on" : "off", s.ffb.gain, s.ffb.refNm, s.ffb.dirSign, s.ctl.wheelBaseRotation, (int)s.ctl.steer.Valid(), s.ctl.steer.device.c_str(),
+        (int)s.ctl.throttle.Valid(), (int)s.ctl.brake.Valid(), s.assist.steerSpeedSens, s.assist.counterSteer, s.assist.autoShift, s.absLevel, s.tcLevel, s.setupDone);
+}
+
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
+    SetUnhandledExceptionFilter(CrashFilter);
+    std::set_terminate(OnTerminate);
+    signal(SIGABRT, OnSignal);
+    _set_purecall_handler(OnPureCall);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    LogOpen(UserDir() + "apexsim.log");
+    Log("APEXSIM %s (built %s %s), %s", APEXSIM_VERSION, __DATE__, __TIME__, WindowsVersion().c_str());
+    {
+        char cl[512] = {}; WideCharToMultiByte(CP_UTF8, 0, cmd ? cmd : L"", -1, cl, sizeof cl - 1, nullptr, nullptr);
+        Log("command line: \"%s\", data folder: %s", cl, DataDir().c_str());
+    }
     AppSettings settings; settings.Load();
+    Log("settings file %s: %s", (UserDir() + "apexsim.ini").c_str(), settings.loaded ? "loaded" : "not found (defaults, first run)");
     auto flag = [&](const wchar_t* f) { return cmd && wcsstr(cmd, f) != nullptr; };
     // -test: windowed, FFB off, settings not saved. -autodrive: autopilot. -shots: screenshots + log, then exit.
-    // -triple: force triple-screen layout (test window is 3:0.56 wide).
+    // -triple: force triple-screen layout (test window is 3:0.56 wide). -uishots: menu / wizard screenshots, then exit.
     bool test = flag(L"-test"), autodrive = flag(L"-autodrive"), shots = flag(L"-shots"), tripleTest = flag(L"-triple");
+    const bool uiShots = flag(L"-uishots"), wizardTest = flag(L"-wizard"), robust = flag(L"-robust"), mirrorCheck = flag(L"-mirrorcheck");
+    bool mirrorDone = false; const bool frameSeq = flag(L"-frameseq"); int seqN = 0;
+    if (uiShots) test = true;
     if (flag(L"-windowed") || test) settings.disp.fullscreen = false;
     if (test) settings.ffb.enabled = false;
+    if (test) settings.readOnly = true;
     if (tripleTest) settings.disp.mode = 2;
     // -bench WxH: offscreen render at WxH, autodrive, cycle the quality presets, log fps / GPU ms per preset.
     int benchW = 0, benchH = 0;
@@ -156,18 +225,36 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         if (benchW < 64 || benchH < 64) benchW = benchH = 0;
     }
     const bool bench = benchW > 0;
-    if (bench) { test = true; autodrive = true; settings.disp.fullscreen = false; settings.ffb.enabled = false; settings.disp.vsync = false; settings.disp.dynRes = false; settings.disp.mode = 0; }
+    int benchLock = -1;   // -benchpreset N: the whole lap at one preset (profiling)
+    if (const wchar_t* p = cmd ? wcsstr(cmd, L"-benchpreset ") : nullptr) benchLock = std::clamp(_wtoi(p + 13), 0, 3);
+    if (bench) { test = true; autodrive = true; settings.disp.fullscreen = false; settings.ffb.enabled = false; settings.disp.vsync = false; settings.disp.dynRes = false; settings.disp.mode = 0; settings.readOnly = true; }
     if (const wchar_t* p = cmd ? wcsstr(cmd, L"-preset ") : nullptr) settings.disp.quality = std::clamp(_wtoi(p + 8), 0, 3);
     if (const wchar_t* p = cmd ? wcsstr(cmd, L"-tod ") : nullptr) settings.disp.timeOfDay = std::clamp(_wtoi(p + 5), 0, 2);
+    if (const wchar_t* p = cmd ? wcsstr(cmd, L"-hud ") : nullptr) settings.disp.hud = std::clamp(_wtoi(p + 5), -1, 1);
+    if (const wchar_t* p = cmd ? wcsstr(cmd, L"-vdash ") : nullptr) settings.disp.virtualDash = std::clamp(_wtoi(p + 7), -1, 1);
+    if (test && !flag(L"-dynres")) settings.disp.dynRes = false;   // test shots / logs: fixed resolution unless asked
     const bool multiPass = flag(L"-multipass");
     const bool quick = flag(L"-quick");
     // -fovscale X: widen the view for inspecting the cockpit in test screenshots (not geometrically correct)
     if (const wchar_t* p = cmd ? wcsstr(cmd, L"-fovscale ") : nullptr) settings.disp.fovScale = Clamp(_wtof(p + 10), 0.5, 3.0);
     // -seat x,y,z: eye offset (cm) for inspection shots
     if (const wchar_t* p = cmd ? wcsstr(cmd, L"-seat ") : nullptr) swscanf(p + 6, L"%lf,%lf,%lf", &settings.disp.seatX, &settings.disp.seatY, &settings.disp.seatZ);
+    double startAt = -1;   // -at <s>: start at that distance along the track (inspection)
+    if (const wchar_t* p = cmd ? wcsstr(cmd, L"-at ") : nullptr) startAt = _wtof(p + 4);
+
+    std::string missing;
+    if (!CheckData(missing)) {
+        std::string msg = "APEXSIM cannot find some of its data files:\n\n" + missing +
+                          "\nLooked in: " + DataDir() + "\n\nExtract the whole APEXSIM folder from the zip (APEXSIM.exe and the data folder side by side) and start it again.";
+        Log("fatal: missing data files:\n%s", missing.c_str());
+        if (!test) MessageBoxA(nullptr, msg.c_str(), "APEXSIM - data files missing", MB_ICONERROR);
+        LogClose();
+        return 2;
+    }
 
     WNDCLASSEXW wc{sizeof wc}; wc.style = CS_HREDRAW | CS_VREDRAW; wc.lpfnWndProc = WndProc; wc.hInstance = hi;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.lpszClassName = L"APEXSIM";
+    wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
     RegisterClassExW(&wc);
     HWND hwnd = CreateWindowExW(0, L"APEXSIM", L"APEXSIM", WS_OVERLAPPEDWINDOW, 100, 100, 1600, 900, nullptr, nullptr, hi, nullptr);
     SetFullscreen(hwnd, settings.disp.fullscreen);
@@ -175,13 +262,19 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
                 SetWindowPos(hwnd, HWND_TOP, 40, 40, rc.right - rc.left, rc.bottom - rc.top, SWP_SHOWWINDOW); }
     ShowWindow(hwnd, SW_SHOW);
 
+    const int debugView = [&] { const wchar_t* p = cmd ? wcsstr(cmd, L"-debugview ") : nullptr; return p ? _wtoi(p + 11) : 0; }();
     if (!gR.Init(hwnd, QualityFromSettings(settings.disp), benchW, benchH)) {
+        Log("fatal: renderer: %s", gR.LastError().c_str());
         if (test) { FILE* e = fopen("render_error.txt", "w"); if (e) { fputs(gR.LastError().c_str(), e); fclose(e); } }
-        else MessageBoxA(hwnd, gR.LastError().c_str(), "APEXSIM - renderer failed", MB_ICONERROR);
+        else MessageBoxA(hwnd, ("The renderer could not start:\n\n" + gR.LastError() + "\n\nAPEXSIM needs a Direct3D 11 graphics card with an up-to-date driver.").c_str(), "APEXSIM - renderer failed", MB_ICONERROR);
+        LogClose();
         return 1;
     }
     gR.ForceMultiPass(multiPass);
-    if (const wchar_t* p = cmd ? wcsstr(cmd, L"-debugview ") : nullptr) gR.SetDebugView(_wtoi(p + 11));
+    gR.SetDebugView(debugView);
+    Log("GPU: %s, %zu MB, %s, window %d x %d", gR.AdapterName().c_str(), gR.AdapterVramMB(), gR.MultiViewSupported() ? "single-pass multi-view" : "multi-pass views", gR.Width(), gR.Height());
+    DisplayInfo dinfo = QueryDisplay(hwnd);
+    Log("display: %d monitor(s), this one %d x %d (%.0f x %.0f cm reported)%s", dinfo.monitors, dinfo.monW, dinfo.monH, dinfo.monWcm, dinfo.monHcm, dinfo.spanned ? ", spanned (Surround/Eyefinity)" : "");
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGui::GetIO().IniFilename = nullptr;
@@ -198,20 +291,35 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     Track track; std::string trackErr;
     if (trackName == "test" || !LoadTrack(DataDir() + "tracks\\" + trackName + "\\", track, trackErr)) {
         if (trackName != "test") {
+            Log("track '%s' failed: %s - using the test circuit", trackName.c_str(), trackErr.c_str());
             if (test) { FILE* e = fopen("track_error.txt", "w"); if (e) { fputs(trackErr.c_str(), e); fclose(e); } }
-            else MessageBoxA(hwnd, (trackErr + "\nUsing the test circuit.").c_str(), "APEXSIM - track", MB_ICONWARNING);
+            else MessageBoxA(hwnd, ("The track data could not be loaded:\n" + trackErr + "\n\nUsing the flat test circuit instead.").c_str(), "APEXSIM - track", MB_ICONWARNING);
         }
         track = MakeTestTrack();
+        trackName = "test";
     }
+    Log("track: %s, %.0f m, %d walls, terrain %dx%d", track.name.c_str(), track.length, (int)track.walls.size(), track.hfNx, track.hfNz);
     bool flatTest = track.hf.empty();
     CarParams cp; cp.Load(DataDir() + "cars\\bmw_m4_gt3\\car.ini");
-    Scene scene; scene.Build(gR, track, cp);
+    Scene scene;
+    {
+        double t0 = QpcSeconds();
+        scene.Build(gR, track, cp);
+        Log("scene built in %.2f s", QpcSeconds() - t0);
+    }
 
-    // audio: never fatal (no device = silent). Test runs play quietly on the speakers.
+    // audio: never fatal (no device = silent, retried). Test runs play quietly on the speakers.
     if (test) settings.audio.master = std::min(settings.audio.master, 0.2);
-    static Audio audio; audio.Init(); audio.SetSettings(settings.audio);
-    Sim sim; sim.SetAudio(&audio); sim.Start(hwnd, &track, cp, settings);
+    static Audio audio;
+    bool audioOk = audio.Init(); audio.SetSettings(settings.audio);
+    Log("audio: %s%s", audioOk ? "default output device open" : "no output device (silent; retried every 5 s)", audioOk && audio.SamplesLoaded() > 0 ? ", optional local recordings loaded" : ", procedural synth");
+    Sim sim; sim.SetAudio(&audio);
+    if (!test) sim.SetBestFile(UserDir() + "personal_best_" + trackName + ".txt");
+    if (startAt >= 0) sim.SetStartS(startAt);
+    sim.SetPassiveInput(test);   // test / bench runs never take the wheel exclusively (a game may be using it)
+    sim.Start(hwnd, &track, cp, settings);
     if (autodrive) sim.SetAutodrive(true);
+    LogSettings(settings);
     // Screenshots: by time on the test circuit; on a real track at named places on the first lap, then
     // the run continues until the second (flying) lap is complete.
     const double shotTimes[] = {4, 12, 25, 45, 70, 125};
@@ -221,7 +329,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
                                  {5480, L"chase"}, {6060, L"murrays"}};
     int shotIdx = 0; double tStart = QpcSeconds(), logT = 0;
     FILE* tlog = nullptr;
-    if (shots) { CreateDirectoryW((std::wstring(L"shots")).c_str(), nullptr); tlog = _wfopen(L"shots\\log.txt", L"w"); }
+    if (shots || uiShots) { CreateDirectoryW((std::wstring(L"shots")).c_str(), nullptr); }
+    if (shots) tlog = _wfopen(L"shots\\log.txt", L"w");
     if (tlog) fprintf(tlog, "track=%s length=%.0f walls=%d terrain=%dx%d\n", track.name.c_str(), track.length, (int)track.walls.size(), track.hfNx, track.hfNz);
 
     int benchPreset = -1, benchSkip = 0, benchShotPending = -1; bool benchShot[4] = {};
@@ -230,8 +339,32 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     if (bench) CreateDirectoryW(L"shots", nullptr);
     SimStatus lastSt;
     UiContext ui; ui.sim = &sim; ui.settings = &settings; ui.carParams = &cp; ui.audioRunning = audio.Running();
+    Menu menu;
+    MenuContext mc; mc.sim = &sim; mc.settings = &settings; mc.carParams = &cp; mc.renderer = &gR; mc.display = dinfo;
+    mc.trackName = trackName == "bathurst" ? "Mount Panorama" : track.name; mc.gpuName = gR.AdapterName();
+    if (!test) menu.Open(settings.setupDone ? Menu::Screen::Main : Menu::Screen::Wizard);
+    if (wizardTest) menu.Open(Menu::Screen::Wizard);
+    bool menuWasActive = false;
     double lastT = QpcSeconds(), fpsAcc = 0; int fpsN = 0;
     bool prevF1 = false, prevF5 = false, prevP = false, prevF11 = false, prevEsc = false;
+    double devChangeT = -1, audioCheckT = QpcSeconds(), devLogT = QpcSeconds() + 1.5;
+    bool pausedByMinimize = false;
+    int uiShot = 0; double uiShotT = QpcSeconds() + 1.5;
+
+    // Device lost (driver reset / GPU removed): rebuild the renderer, the GPU side of the scene and ImGui's DX11 backend.
+    auto rebuildRenderer = [&]() -> bool {
+        HRESULT why = gR.Device() ? gR.Device()->GetDeviceRemovedReason() : S_OK;
+        Log("renderer: device lost (reason 0x%08lX) - rebuilding", (unsigned long)why);
+        ImGui_ImplDX11_Shutdown();
+        gR.Shutdown(); gR.~Renderer(); new (&gR) Renderer();
+        scene.~Scene(); new (&scene) Scene();
+        if (!gR.Init(hwnd, QualityFromSettings(settings.disp), benchW, benchH)) { Log("renderer: rebuild failed: %s", gR.LastError().c_str()); return false; }
+        gR.ForceMultiPass(multiPass); gR.SetDebugView(debugView);
+        scene.Build(gR, track, cp);
+        ImGui_ImplDX11_Init(gR.Device(), gR.Ctx());
+        Log("renderer: rebuilt on %s", gR.AdapterName().c_str());
+        return true;
+    };
 
     while (!gQuit) {
         MSG msg;
@@ -240,22 +373,92 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
             TranslateMessage(&msg); DispatchMessageW(&msg);
         }
         if (gQuit) break;
-        if (gResize) { gR.Resize(gW, gH); gResize = false; }
+        double nowQ = QpcSeconds();
+        // ---- robustness: device hot-plug, monitor changes, audio device, minimised window, GPU loss ----
+        if (gDevicesChanged) { gDevicesChanged = false; devChangeT = nowQ + 1.0; }
+        if (devChangeT > 0 && nowQ > devChangeT) { devChangeT = -1; sim.Rescan(); Log("input: devices changed - rescanning"); devLogT = nowQ + 1.0; }
+        if (devLogT > 0 && nowQ > devLogT) {
+            devLogT = -1;
+            for (auto& d : sim.Devices()) Log("input device: %s%s", d.name.c_str(), d.ffb ? " [force feedback]" : "");
+            SimStatus s0 = sim.Status();
+            Log("input: force-feedback wheel %s", s0.haveFfb ? s0.ffbDevice.c_str() : "none");
+        }
+        if (gDisplayChanged) {
+            gDisplayChanged = false;
+            if (settings.disp.fullscreen) SetFullscreen(hwnd, true);
+            mc.display = QueryDisplay(hwnd);
+            Log("display changed: %d monitor(s), %d x %d", mc.display.monitors, mc.display.monW, mc.display.monH);
+        }
+        if (nowQ - audioCheckT > 5.0) {
+            audioCheckT = nowQ;
+            if (settings.audio.enabled && !audio.Healthy()) {
+                bool was = audio.Running();
+                audio.Shutdown();
+                bool ok = audio.Init(); audio.SetSettings(settings.audio);
+                if (ok || was) Log("audio: output device %s", ok ? "(re)opened" : "lost");
+                ui.audioRunning = mc.audioRunning = ok;
+            }
+        }
+        if (IsIconic(hwnd) && !bench) {
+            if (!test && !sim.Paused()) { sim.SetPaused(true); pausedByMinimize = true; }
+            if (robust && nowQ - tStart > 21) ShowWindow(hwnd, SW_RESTORE);
+            Sleep(30);
+            continue;
+        } else if (pausedByMinimize) { pausedByMinimize = false; if (!menu.Active()) sim.SetPaused(false); }
+        // -robust: scripted faults while the autopilot drives (GPU device lost, input rescan / wheel replug,
+        // audio device gone, window resizes); every one must recover without a crash. Then exit at 26 s.
+        if (robust) {
+            static int step = 0; double el = nowQ - tStart;
+            if (step == 0 && el > 6) { step++; gR.SimulateDeviceLost(); Log("test: simulating a lost GPU device"); }
+            else if (step == 1 && el > 9) { step++; sim.Rescan(); Log("test: input rescan (wheel unplug / replug path)"); }
+            else if (step == 2 && el > 11) { step++; audio.Shutdown(); audioCheckT = nowQ - 4.0; Log("test: audio device closed (as if unplugged)"); }
+            else if (step == 3 && el > 15) { step++; SetWindowPos(hwnd, nullptr, 0, 0, 1280, 720, SWP_NOMOVE | SWP_NOZORDER); Log("test: window resized to 1280x720"); }
+            else if (step == 4 && el > 17) { step++; SetWindowPos(hwnd, nullptr, 0, 0, 1700, 500, SWP_NOMOVE | SWP_NOZORDER); Log("test: window resized to 1700x500"); }
+            else if (step == 5 && el > 19) { step++; ShowWindow(hwnd, SW_MINIMIZE); Log("test: minimised"); }
+            else if (step == 6 && el > 21) { step++; ShowWindow(hwnd, SW_RESTORE); Log("test: restored"); }
+            else if (step == 7 && el > 24) { step++; SimStatus s9 = sim.Status(); Log("test: robust run OK, speed %.0f km/h, audio %d, resets %d", s9.tel.speed * 3.6, (int)audio.Healthy(), s9.resets); }
+            else if (step == 8 && el > 26) gQuit = true;
+        }
+        if (gR.DeviceLost()) {
+            if (!rebuildRenderer()) {
+                if (!test) MessageBoxA(hwnd, "The graphics device was lost and could not be restarted.\nPlease restart APEXSIM (see apexsim.log).", "APEXSIM", MB_ICONERROR);
+                break;
+            }
+            gResize = false;
+        }
+        if (gResize) { gR.Resize(gW, gH); gResize = false; mc.display = QueryDisplay(hwnd); }
 
         // hotkeys
         bool fg = GetForegroundWindow() == hwnd;
         auto key = [&](int vk, bool& prev) { bool d = fg && (GetAsyncKeyState(vk) & 0x8000); bool e = d && !prev; prev = d; return e; };
-        if (key(VK_F1, prevF1) || key(VK_ESCAPE, prevEsc)) ui.showPanels = !ui.showPanels;
+        const bool typing = ImGui::GetIO().WantTextInput;
+        if (key(VK_F1, prevF1)) ui.showPanels = !ui.showPanels;
+        if (key(VK_ESCAPE, prevEsc) && !typing) { if (ui.showPanels && !menu.Active()) ui.showPanels = false; else menu.OnEscape(); }
         if (key(VK_F5, prevF5)) sim.ResetCar();
-        if (key('P', prevP) && !ImGui::GetIO().WantTextInput) sim.SetPaused(!sim.Paused());
+        if (key('P', prevP) && !typing && !menu.Active()) sim.SetPaused(!sim.Paused());
         if (key(VK_F11, prevF11)) { settings.disp.fullscreen = !settings.disp.fullscreen; SetFullscreen(hwnd, settings.disp.fullscreen); }
+        // menus pause the car (not in test runs)
+        if (menu.Active() != menuWasActive) {
+            if (menu.Active() && !test && !sim.Paused()) { sim.SetPaused(true); menu.pausedByMenu = true; }
+            if (!menu.Active()) {
+                if (menu.pausedByMenu) { sim.SetPaused(false); menu.pausedByMenu = false; }
+                if (!test) settings.Save();
+                ui.hintUntil = ImGui::GetTime() + 8;
+            }
+            menuWasActive = menu.Active();
+        }
+        {   // menu navigation with keyboard / gamepad only while a menu is open (driving keys stay free otherwise)
+            ImGuiIO& io = ImGui::GetIO();
+            if (menu.Active()) io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+            else io.ConfigFlags &= ~(ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad);
+        }
 
         double now = QpcSeconds(), dtF = now - lastT; lastT = now;
         fpsAcc += dtF; fpsN++;
         if (fpsAcc > 0.5) { ui.fps = fpsN / fpsAcc; ui.frameMs = fpsAcc / fpsN * 1000; fpsAcc = 0; fpsN = 0; }
 
         // pick up changes made on the sim side (binding detection, ABS/TC buttons, calibration)
-        if (sim.HasChanges()) settings = sim.GetSettings();
+        if (sim.HasChanges()) { bool ro = settings.readOnly; settings = sim.GetSettings(); settings.readOnly = ro; }
 
         RenderState rs = sim.Sample();
         SimStatus st = sim.Status();
@@ -283,7 +486,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
             double el = now - tStart;
             if (el > 4.0) {
                 int slice = (int)((el - 4.0) / 2.0);
-                int want = slice % 4;
+                int want = benchLock >= 0 ? benchLock : slice % 4;
                 if (want != benchPreset) {
                     benchPreset = want; benchSkip = 8;
                     Quality q = Quality::Preset(want); gR.SetQuality(q);
@@ -308,12 +511,25 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         ui.centerW = triple ? gR.Width() / 3.0f : (float)gR.Width();
         ui.centerX = triple ? ui.centerW : 0; ui.height = (float)gR.Height();
         if (gR.Offscreen()) { ui.centerW = (float)gR.Width(); ui.centerX = 0; }
+        ui.hudOn = d.HudOn(triple); ui.hudDelta = d.hudDelta; ui.menuOpen = menu.Active();
+        mc.triple = triple; mc.hfovDeg = hf; mc.vfovDeg = vf; mc.sideAngleDeg = sa;
+        mc.centerX = ui.centerX; mc.centerW = ui.centerW; mc.height = ui.height; mc.fps = ui.fps; mc.audioRunning = audio.Running();
+        {   // virtual dash offset: auto = the display centre ~2 deg inside the bottom edge of a single screen
+            double lift = 0;
+            if (d.virtualDash == 1) lift = d.virtualDashCm / 100.0;
+            else if (d.virtualDash < 0 && !triple) lift = std::min(0.22, scene.DashLiftFor(vf * 0.5 - 2.0));
+            scene.SetDashLift(lift); mc.dashLiftCm = lift * 100;
+        }
+        // door mirrors follow the seat (auto-aim) + the driver's trims (+ yaw = outward on each side)
+        scene.SetEyeOffset(V3{d.seatX / 100, d.seatY / 100, d.seatZ / 100});
+        scene.SetMirrorTrim(1, -d.mirrorYawL, d.mirrorPitchL);
+        scene.SetMirrorTrim(2, d.mirrorYawR, d.mirrorPitchR);
 
         ImGui_ImplDX11_NewFrame(); ImGui_ImplWin32_NewFrame(); ImGui::NewFrame();
         double cpu0 = QpcSeconds();
         gR.Begin(fp);
         scene.Draw(gR, rs, cp, st);
-        RenderCarDisplays(gR, st, cp);
+        if ((frameNo & 1) == 0 || ui.fps < 90) RenderCarDisplays(gR, st, cp);   // car screens: every 2nd frame at high fps
         gR.End();
         double cpuMs = (QpcSeconds() - cpu0) * 1000;
         cpuAcc += cpuMs; cpuN++;
@@ -341,28 +557,68 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         UiDrawHud(ui, st);
         ui.settingsChanged = false;
         UiDrawPanels(ui, st);
-        if (ui.settingsChanged) { sim.SetSettings(settings); audio.SetSettings(settings.audio); }
-        if (ui.qualityChanged) { ui.qualityChanged = false; gR.SetQuality(QualityFromSettings(settings.disp)); }
-        if (ui.reloadShaders) { ui.reloadShaders = false; ui.renderError = gR.ReloadShaders() ? "" : gR.LastError(); }
+        mc.settingsChanged = mc.qualityChanged = false;
+        menu.Draw(mc, st);
+        menu.Frame(mc);
+        if (mc.quit) gQuit = true;
+        if (mc.toggleFullscreen) { mc.toggleFullscreen = false; settings.disp.fullscreen = !settings.disp.fullscreen; SetFullscreen(hwnd, settings.disp.fullscreen); }
+        if (ui.settingsChanged || mc.settingsChanged) { sim.SetSettings(settings); audio.SetSettings(settings.audio); }
+        if (ui.qualityChanged || mc.qualityChanged) { ui.qualityChanged = false; gR.SetQuality(QualityFromSettings(settings.disp)); }
+        if (ui.reloadShaders) { ui.reloadShaders = false; ui.renderError = gR.ReloadShaders() ? "" : gR.LastError(); if (!ui.renderError.empty()) Log("shader reload failed: %s", ui.renderError.c_str()); }
         ImGui::Render();
         gR.BindBackBuffer();
         if (!bench) ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        // ---- -uishots: every menu screen and wizard step, one PNG each (ImGui is in the back buffer here) ----
+        if (uiShots && now > uiShotT) {
+            struct UiStep { const wchar_t* name; int screen; int arg; };
+            static const UiStep steps[] = {
+                {L"main_menu", 1, 0}, {L"settings_display", 2, 0}, {L"settings_graphics", 2, 1}, {L"settings_controls", 2, 2},
+                {L"settings_ffb", 2, 3}, {L"controls", 3, 0}, {L"wizard0_welcome", 4, 0}, {L"wizard1_screen", 4, 1},
+                {L"wizard2_wheel", 4, 2}, {L"wizard3_ffb", 4, 3}, {L"wizard4_graphics", 4, 4}, {L"wizard4_benchmark", 5, 4}, {L"hud", 0, 0}};
+            const int nSteps = (int)(sizeof steps / sizeof steps[0]);
+            static int phase = 0;   // 0: set up the screen, 1: shoot
+            if (uiShot >= nSteps) gQuit = true;
+            else if (phase == 0) {
+                const UiStep& u = steps[uiShot];
+                if (u.screen == 0) menu.Close();
+                else if (u.screen == 1) menu.Open(Menu::Screen::Main);
+                else if (u.screen == 2) { menu.Open(Menu::Screen::Main); menu.Open(Menu::Screen::Settings, u.arg); }
+                else if (u.screen == 3) { menu.Open(Menu::Screen::Main); menu.Open(Menu::Screen::Controls); }
+                else if (u.screen == 4) { if (menu.Current() != Menu::Screen::Wizard) menu.Open(Menu::Screen::Wizard); menu.SetWizardStep(u.arg); }
+                else if (u.screen == 5) { menu.SetWizardStep(4); menu.StartBenchmark(mc); }
+                phase = 1; uiShotT = now + 0.8;
+            } else if (menu.BenchRunning()) { uiShotT = now + 0.5; } else {
+                wchar_t p[96]; swprintf(p, 96, L"shots\\ui_%02d_%s.png", uiShot, steps[uiShot].name);
+                gR.SaveScreenshot(p); Log("uishot %ls", p);
+                uiShot++; phase = 0; uiShotT = now + 0.3;
+            }
+        }
         if (shots) {
             double el = now - tStart;
             if (tlog && el - logT >= 1.0) {
                 logT = el;
                 const GpuTimes& gt = gR.Gpu();
                 fprintf(tlog, "gpu=%.2fms (sky %.2f shadow %.2f mirror %.2f main %.2f post %.2f) draws=%d res=%.2f ", gt.total, gt.sky, gt.shadows, gt.mirrors, gt.main, gt.post, gR.DrawCalls(), gR.ResScale());
-                fprintf(tlog, "t=%5.1f fps=%5.0f phys=%4.0fHz %.3fms v=%5.1f gear=%d rpm=%5.0f lat=%5.2f long=%5.2f s=%6.0f lap=%.2f last=%.3f laps=%d steerNm=%.1f abs=%d tc=%.2f t=%.1f surf=%d%d%d%d alt=%.0f walls=%d/%.1f thr=%.2f brk=%.2f vt=%.0f err=%.1f resets=%d\n",
+                fprintf(tlog, "t=%5.1f fps=%5.0f phys=%4.0fHz %.3fms v=%5.1f gear=%d rpm=%5.0f lat=%5.2f long=%5.2f s=%6.0f lap=%.2f last=%.3f laps=%d steerNm=%.1f abs=%d tc=%.2f t=%.1f surf=%d%d%d%d alt=%.0f walls=%d/%.1f thr=%.2f brk=%.2f vt=%.0f err=%.1f resets=%d valid=%d cuts=%d\n",
                         el, ui.fps, st.loopHz, st.physMs, st.tel.speed * 3.6, st.tel.gear, st.tel.rpm, st.tel.latG, st.tel.longG,
                         st.trackS, st.lapTime, st.lastLap, st.laps, st.tel.steerTorqueNm, (int)st.tel.absActive, st.tel.tcCut,
                         st.trackT, st.surface[0], st.surface[1], st.surface[2], st.surface[3], rs.pos.y + track.elevBaseAsl,
-                        st.tel.wallHits, st.tel.lastImpact * 3.6, st.tel.throttle, st.tel.brake, st.autoTarget * 3.6, st.lineErr, st.resets);
+                        st.tel.wallHits, st.tel.lastImpact * 3.6, st.tel.throttle, st.tel.brake, st.autoTarget * 3.6, st.lineErr, st.resets, (int)st.lapValid, st.cuts);
                 fflush(tlog);
                 static bool dumped = false;
                 if (!dumped && autodrive && el > 2 && sim.DumpProfile("shots\\profile.csv")) {
                     dumped = true; fprintf(tlog, "autopilot predicted lap %.2f s\n", st.predictedLap);
                 }
+            }
+            if (frameSeq && seqN < 12 && el > 9.0) {   // -frameseq: 12 consecutive frames (vegetation popping check)
+                wchar_t p[64]; swprintf(p, 64, L"shots\\seq_%02d.png", seqN++); gR.SaveScreenshot(p);
+                if (seqN == 12) gQuit = true;
+            }
+            if (mirrorCheck && !mirrorDone && el > 5.0) {   // -mirrorcheck: dump the mirror views + how much ground they show
+                mirrorDone = true; float ms[3][2] = {};
+                gR.SaveMirrorAtlas(L"shots\\mirrors.png", ms);
+                Log("mirrorcheck: seat %.0f,%.0f,%.0f cm: ground fraction lower/upper half: camera %.2f/%.2f  left %.2f/%.2f  right %.2f/%.2f",
+                    d.seatX, d.seatY, d.seatZ, ms[0][0], ms[0][1], ms[1][0], ms[1][1], ms[2][0], ms[2][1]);
             }
             if (quick) {   // -quick: a few early shots, then exit (fast iteration on visuals)
                 const double qt[] = {3.5, 7, 11, 15};
@@ -421,13 +677,17 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
             fclose(bf);
         }
     }
-    settings = sim.GetSettings();
-    sim.Stop();
+    { bool ro = settings.readOnly; settings = sim.GetSettings(); settings.readOnly = ro; }
+    sim.Stop();               // stops the physics thread: forces zeroed, wheel released
+    Input::EmergencyStop();   // belt and braces (no-op once the devices are closed)
     audio.Shutdown();
     if (!test) settings.Save();
-    if (tlog) { fprintf(tlog, "final: laps=%d last=%.3f best=%.3f wallHits=%d resets=%d predicted=%.2f predictedFullGrip=%.2f audio=%d\n", lastSt.laps, lastSt.lastLap, lastSt.bestLap, lastSt.tel.wallHits, lastSt.resets, lastSt.predictedLap, lastSt.predictedFullLap, (int)ui.audioRunning); fclose(tlog); }
+    Log("session: laps %d, last %.3f, session best %.3f, personal best %.3f, cuts %d, wall hits %d", lastSt.laps, lastSt.lastLap, lastSt.bestLap, lastSt.pbLap, lastSt.cuts, lastSt.tel.wallHits);
+    if (tlog) { fprintf(tlog, "final: laps=%d last=%.3f best=%.3f wallHits=%d resets=%d predicted=%.2f predictedFullGrip=%.2f audio=%d cuts=%d lastValid=%d\n", lastSt.laps, lastSt.lastLap, lastSt.bestLap, lastSt.tel.wallHits, lastSt.resets, lastSt.predictedLap, lastSt.predictedFullLap, (int)ui.audioRunning, lastSt.cuts, (int)lastSt.lastLapValid); fclose(tlog); }
     ImGui_ImplDX11_Shutdown(); ImGui_ImplWin32_Shutdown(); ImGui::DestroyContext();
     gR.Shutdown();
     DestroyWindow(hwnd);
+    Log("exit OK");
+    LogClose();
     return 0;
 }
