@@ -256,6 +256,12 @@ void MatConcrete(inout Surface s, float3 wp, float3 uva, float4 vcol) {
     // road grime splash at the bottom, tyre rub marks
     float grime = saturate(1 - h / 0.7) * (0.6 + 0.4 * noiseTex.Sample(sWrap, float2(uva.x / 3, h)).g);
     alb *= 1 - 0.45 * grime;
+    // precast barrier units (3 m): a slightly different tone per unit and a dark sealed joint between them. Regular
+    // close verticals are what the eye reads speed from on the walled sections (Conrod, the Mountain)
+    float unitN = uva.x / 3.0;
+    alb *= 0.93 + 0.14 * Hash(float2(floor(unitN), 7.7));
+    float joint = AABand(frac(unitN + 0.5) - 0.5, 0.006);
+    alb = lerp(alb, alb * 0.25, joint * 0.85);
     s.albedo = alb;
     s.rough = lerp(0.7, 0.95, t.rough);
     s.ao = t.ao * vcol.a * lerp(0.75, 1, saturate(h / 0.25));

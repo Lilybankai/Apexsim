@@ -90,6 +90,9 @@ struct Quality {
     int aniso = 8; bool bloom = true; bool cloudShadows = true;
     bool interiorMirror = true;    // live interior rear-view mirror (4th mirror slot); off on Low
     bool cheapRoad = false;        // Low: asphalt with one scan sample and no procedural noise (materials.hlsli MatAsphalt)
+    // speed / atmosphere (polish 2): particle pool (wheel dust, tyre smoke, edge dust), floating particulates around
+    // the eye, translational motion blur taps (0 = off), screen-space sun shafts, film grain amount
+    int particleMax = 3000, motes = 500, motionBlur = 8; bool sunShafts = true; float grain = 0.016f;
     static Quality Preset(int p);
 };
 
@@ -131,6 +134,8 @@ public:
     static const int kMirrorSlots = 4;
     void SetMirror(int k, const MirrorDef& m) { if (k >= 0 && k < kMirrorSlots) fp_.mirrors[k] = m; }
     void SetCarWorld(const M4& w) { fp_.carWorld = w; }
+    // particles for this frame (src/render/particles.cpp): 12 floats each, drawn in the main views after the opaque pass
+    void SetParticles(const float* data, int count) { partCpu_.assign(data ? data : nullptr, data ? data + (size_t)count * 12 : nullptr); }
     const FrameParams& Frame() const { return fp_; }
     void End();                           // renders everything, resolves, tonemaps to the back buffer / offscreen target
     void BindBackBuffer();                // for ImGui
@@ -227,7 +232,7 @@ private:
     // mirrors
     ID3D11Texture2D* mirTex_ = nullptr; ID3D11RenderTargetView* mirRtv_ = nullptr; ID3D11ShaderResourceView* mirSrv_ = nullptr;
     ID3D11Texture2D* mirDepth_ = nullptr; ID3D11DepthStencilView* mirDsv_ = nullptr; int mirW_ = 0, mirH_ = 0;
-    M4 mirrorVP_[kMirrorSlots]; bool mirrorOn_[kMirrorSlots] = {}; float mirrorConvex_[kMirrorSlots] = {1, 1, 1, 1};
+    M4 mirrorVP_[kMirrorSlots]; bool mirrorOn_[kMirrorSlots] = {}; float mirrorConvex_[kMirrorSlots] = {1, 1, 1, 1}; F4 mirrorPlane3_{};
     // sky
     ID3D11Texture2D* skyTex_ = nullptr; ID3D11RenderTargetView* skyRtv_ = nullptr; ID3D11ShaderResourceView* skySrv_ = nullptr;
     ID3D11Texture2D* irrTex_ = nullptr; ID3D11RenderTargetView* irrRtv_ = nullptr; ID3D11ShaderResourceView* irrSrv_ = nullptr;
@@ -271,4 +276,13 @@ private:
     bool deviceLost_ = false; std::string adapter_; size_t vramMB_ = 0;
     uint64_t shaderHash_ = 0;
     bool gpuSample_ = false; double dynEma_ = 0; int dynHold_ = 0;   // dynamic resolution controller
+    // polish 2: particles, depth SRV (motion blur, sun shafts), quarter-res sun shaft targets, post-fx constants
+    std::vector<float> partCpu_; ID3D11Buffer* partBuf_ = nullptr; ID3D11ShaderResourceView* partSrv_ = nullptr; int partCap_ = 0;
+    ID3D11VertexShader* vsPart_[2] = {}; ID3D11PixelShader* psPart_ = nullptr;
+    ID3D11PixelShader* psShaftMask_ = nullptr; ID3D11PixelShader* psShaftBlur_ = nullptr; ID3D11PixelShader* psToneFx_ = nullptr;
+    ID3D11ShaderResourceView* depthSrv_ = nullptr;
+    ID3D11Texture2D* shaftTex_[2] = {}; ID3D11RenderTargetView* shaftRtv_[2] = {}; ID3D11ShaderResourceView* shaftSrv_[2] = {}; int shaftW_ = 0, shaftH_ = 0;
+    ID3D11Buffer* cbFx_ = nullptr; bool shaftsOn_ = false;
+    V3 prevEye_; double prevEyeT_ = -1; V3 eyeVel_;
+    void DrawParticles(Pass& p);
 };

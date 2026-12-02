@@ -181,7 +181,13 @@ void MatMirror(inout Surface s, float3 wp, float3 uva) {
     float2 ndc;
     if (cam) ndc = float2((1 - 2 * saturate(uva.x)) * (matP.z > 0 ? matP.z : 1), 1 - 2 * saturate(uva.y));
     else {
-        float4 cp = mul(float4(wp, 1), mirrorVP[k]);
+        float3 pp = wp;
+        if (k == 3 && dot(mirrorPlane3.xyz, mirrorPlane3.xyz) > 0.5) {   // re-aimed plane: where the eye ray meets it
+            float3 dir = wp - eyeMain.xyz;
+            float dn = dot(dir, mirrorPlane3.xyz);
+            if (abs(dn) > 1e-5) pp = eyeMain.xyz + dir * ((mirrorPlane3.w - dot(eyeMain.xyz, mirrorPlane3.xyz)) / dn);
+        }
+        float4 cp = mul(float4(pp, 1), mirrorVP[k]);
         float cv = k == 0 ? mirrorInfo.x : (k == 1 ? mirrorInfo.y : (k == 2 ? mirrorInfo.z : mirrorInfo.w));   // convex widening
         ndc = cp.xy / cp.w / max(cv, 1.0);
     }

@@ -1091,7 +1091,10 @@ void CarModel::Draw(Renderer& r, const RenderState& s, const CarParams& cp, cons
             default: break;
         }
         if (gr.part == P_MIRROR_C && interiorLive) { m = Material{}; m.id = MAT_MIRROR; m.p0 = 3; }
-        if (gr.part == P_MIRROR_L || gr.part == P_MIRROR_R || (gr.part == P_MIRROR_C && interiorLive)) {
+        // The interior mirror glass stays where the model has it (inside its housing): turning it by the ~19 deg
+        // re-aim buried one end in the housing (a black slab on the glass). The shader intersects the view ray with
+        // the re-aimed mirror plane instead (renderer mirrorPlane3), so the image is that of the re-aimed mirror.
+        if (gr.part == P_MIRROR_L || gr.part == P_MIRROR_R) {
             int k = gr.part == P_MIRROR_L ? 1 : (gr.part == P_MIRROR_R ? 2 : 3);
             const V3& C = mirC_[k];
             M4 glass = M4::Translate((float)-C.x, (float)-C.y, (float)-C.z) * M4::FromRT(MirrorRot(k), C) * car;
