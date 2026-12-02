@@ -8,9 +8,16 @@
 #include <atomic>
 #include <cstdint>
 
+// Plain data (copied with memcpy through the seqlock): no pointers, no std types.
 struct AudioSettings {
+    static constexpr int kEqBands = 31;   // = geq::kBands (graphic_eq.h)
     double master = 0.8, engine = 1.0, tyres = 1.0, ambient = 1.0; // 0..1.5 each
+    double road = 1.0, wind = 1.0;        // 0..1.5: road roar and wind inside the ambient group
     bool enabled = true;
+    // master graphic EQ (after the mix, before the limiter): ISO 1/3-octave bands 20 Hz..20 kHz, dB +-12
+    bool eqOn = true;
+    double eqPre = 0;                     // dB -12..+12, output gain applied with the EQ
+    double eq[kEqBands] = {};
 };
 
 // Everything the synth needs, sampled from the car at 1 kHz. Plain floats so it can be memcpy'd.
@@ -89,6 +96,7 @@ public:
     static void RenderOffline(AudioSynth* s, const AudioFrame& f, const AudioSettings& set, float* out, int n);
     static void DestroyOffline(AudioSynth* s);
     static AudioStats OfflineStats(AudioSynth* s, bool reset);
+    static int OfflineEqActiveBands(AudioSynth* s);        // tests: EQ bands currently processing (0 = bypassed)
     static void OfflineWindOnly(AudioSynth* s, bool on);   // tests: the ambient bus renders only the synth wind
     ~Audio() { Shutdown(); }
 

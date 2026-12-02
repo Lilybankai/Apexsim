@@ -9,13 +9,15 @@
 #include "autopilot.h"
 #include "assist.h"
 #include "../audio/audio.h"
+#include "head_motion.h"
 
 struct RenderState {
     double time = 0;            // sim time (s)
     V3 pos; Quat rot;
     double travel[4] = {}, spin[4] = {}, steer[4] = {};
     double steerWheelDeg = 0;
-    V3 accelLocal;              // body-frame acceleration (m/s^2) for head motion
+    V3 accelLocal;              // body-frame acceleration (m/s^2), smoothed ~50 ms
+    V3 headD;                   // driver head displacement vs the chassis at strength 1 (body frame, m; head_motion.h)
     double vibRoad = 0;         // RMS of high-passed suspension velocity (m/s): road/kerb texture for camera shake
     double rpm = 0, throttle = 0, speed = 0;
 };
@@ -112,6 +114,7 @@ private:
     std::deque<RenderState> ring_;
     double simTime_ = 0;
     double tvLp_[4] = {}, vibE_ = 0;   // camera vibration envelope (sim thread)
+    HeadMotion head_;                  // driver head spring-damper model (sim thread)
     Audio* audio_ = nullptr; AudioFrame af_;   // persistent: the frame helper keeps peak-holds in it
     int64_t qpc0_ = 0;
     Car car_;

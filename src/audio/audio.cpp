@@ -7,7 +7,8 @@
 // reads the latest AudioFrame, smooths every continuous parameter (one-pole) and detects events from
 // counter/flag changes; per sample it ramps those parameters linearly across the block so nothing
 // zippers even though the frame only changes once per device buffer (~10 ms). Oscillators only ever
-// accumulate phase. Three groups (engine / tyres / ambient) are summed, DC-blocked and peak-limited.
+// accumulate phase. Three groups (engine / tyres / ambient) are summed, DC-blocked, equalised (31-band
+// graphic EQ, graphic_eq.h; bypassed when flat) and peak-limited.
 #include "audio.h"
 #include <cmath>
 #include <cstring>
@@ -19,6 +20,7 @@
 #include <filesystem>
 #include <xmmintrin.h>
 #include "../core/ini.h"
+#include "graphic_eq.h"
 
 #define MA_NO_DECODING          // keep identical to miniaudio_impl.cpp
 #define MA_NO_ENCODING
@@ -361,6 +363,7 @@ public:
     }
     int Loaded() const { return bank ? bank->count : 0; }
     void SetWindOnly(bool b) { windOnly = b; }
+    int EqActive() const { return eq.ActiveBands(); }
     AudioStats stats;
 private:
     void BindBank() {   // decorrelate the per-wheel / per-channel read positions
@@ -410,7 +413,10 @@ private:
     bool started = false, needReset = false;
     Rng rng{0x9E3779B9u};
     // group / master
-    Param gE, gT, gA, pause;
+    Param gE, gT, gA, pause, gPre;
+    geq::GraphicEq eq;
+    double eqZero[geq::kBands] = {};
+    float roadMul = 1, windMul = 1;   // player levels of road roar / wind inside the ambient group
     float dcL = 0, dcR = 0, dcxL = 0, dcxR = 0, limEnv = 0, limRel = 0, dcA = 0;
     // ---- engine ----
     Param rpm, load, eGain, drive, rasp, intake, turboAmt, turboF, bovAmt;
@@ -543,6 +549,7 @@ AudioSynth::AudioSynth(int r) : rate(r) {
     for (int h = 0; h < kNH; h++) { hJit[h] = 1; hOff[h] = rng.U(); }
     for (int c = 0; c < 6; c++) cyl[c] = kCylVar[c];
     limRel = std::exp(-1 / (fs * 0.15f)); dcA = std::exp(-2 * kPiF * 12 / fs);
+    eq.Init(fs); gPre.s = gPre.v = 1;
     for (int i = 0; i < 4; i++) {
         Tyre& t = ty[i];
         t.r.s = 0xA511E9B3u * (i + 1); t.lfo = 0.27f * i;
@@ -762,7 +769,7 @@ void AudioSynth::Control(const AudioFrame& f) {
     const float vN = Clampf(spd / 70, 0, 1.4f);
     roughS += ((nRg ? rgh / nRg : roughS) - roughS) * C(0.3f);          // surface roughness, ~0.3 s smoothing
     const float rMul = Clampf(0.70f + 0.30f * roughS, 0.85f, 1.25f);     // fresh ~0.9 .. old Mountain ~1.2 (+2.5 dB road)
-    road.Go(0.022f * std::pow(vN, 1.3f) * (0.5f + 0.5f * onTar * inv) * rMul * pf, C(0.05f));
+    road.Go(0.022f * std::pow(vN, 1.3f) * (0.5f + 0.5f * onTar * inv) * rMul * pf * roadMul, C(0.05f));
     // road roar: 3-pole low-passed noise, energy mostly < 500 Hz (brown-ish, no hiss); a rougher surface
     // opens the filter slightly (grittier), still capped at 420 Hz
     float fr = std::fmin((70 + 2.2f * spd) * Clampf(0.9f + 0.12f * roughS, 0.95f, 1.12f), 420.f); roadL.Set(fr, 0.6f, fs); roadR.Set(fr * 1.07f, 0.6f, fs); road1L.Set(fr * 1.2f, fs); road1R.Set(fr * 1.3f, fs); ngRoad = NG(fr * 0.9f);
@@ -780,7 +787,7 @@ void AudioSynth::Control(const AudioFrame& f) {
     // pipe-like band. The old voice (white noise, 3-pole low-pass up to 1.3 kHz) was a flat band with a cliff
     // edge: that plateau read as hollow/whistly. No gust AM either: any slow level wander reads as a whoop.
     // audio_test -wind checks the spectrum (no peak, mid band, hiss) and the envelope against steady noise.
-    wind.Go(0.150f * std::pow(Clampf(spd / 80, 0, 1.3f), 2.6f) * pf, C(0.05f));
+    wind.Go(0.150f * std::pow(Clampf(spd / 80, 0, 1.3f), 2.6f) * pf * windMul, C(0.05f));
     const float fw = 300 + 4.0f * spd;
     windShelf = 0.75f - 0.25f * SStep(25, 80, spd);
     for (auto& w : wch) w.lp.Set(fw, fs);
@@ -1090,9 +1097,13 @@ void AudioSynth::Block(const AudioFrame& f, const AudioSettings& st) {
     gE.Go(m * Fin((float)st.engine, 0, 1.5f), C(0.05f));
     gT.Go(m * Fin((float)st.tyres, 0, 1.5f), C(0.05f));
     gA.Go(m * Fin((float)st.ambient, 0, 1.5f), C(0.05f));
+    roadMul = Fin((float)st.road, 0, 1.5f); windMul = Fin((float)st.wind, 0, 1.5f);
+    // EQ: off = flat targets (the bands glide back to 0 dB and then bypass), so toggling never clicks
+    eq.SetTargets(st.eqOn ? st.eq : eqZero);
+    gPre.Go(st.eqOn ? std::pow(10.f, Fin((float)st.eqPre, -12, 12) / 20) : 1.f, C(0.03f));
     Control(f);
     for (int i = 0; i < kBlock; i++) {
-        const float ge = gE.Next(), gt = gT.Next(), ga = gA.Next();
+        const float ge = gE.Next(), gt = gT.Next(), ga = gA.Next(), gp = gPre.Next();
         float el, er; Engine(el, er);
         float tl = 0, tr = 0, al = 0, ar = 0;
         Tyres(tl, tr);
@@ -1101,8 +1112,13 @@ void AudioSynth::Block(const AudioFrame& f, const AudioSettings& st) {
         float R = ge * er + gt * tr + ga * ar;
         // DC blocker (asymmetric sources: pops, kerb bumps, saturation)
         float yl = L - dcxL + dcA * dcL, yr = R - dcxR + dcA * dcR;
-        dcxL = L; dcxR = R; dcL = yl; dcR = yr; L = yl; R = yr;
-        if (!std::isfinite(L) || !std::isfinite(R)) { stats.nanCount++; needReset = true; L = R = 0; dcL = dcR = dcxL = dcxR = 0; }
+        dcxL = L; dcxR = R; dcL = yl; dcR = yr;
+        buf[2 * i] = yl * gp; buf[2 * i + 1] = yr * gp;
+    }
+    eq.Process(buf, kBlock, 1 - std::exp(-dtB / 0.025f));
+    for (int i = 0; i < kBlock; i++) {
+        float L = buf[2 * i], R = buf[2 * i + 1];
+        if (!std::isfinite(L) || !std::isfinite(R)) { stats.nanCount++; needReset = true; L = R = 0; dcL = dcR = dcxL = dcxR = 0; eq.Reset(); }
         float a = std::fmax(std::fabs(L), std::fabs(R));
         stats.peakPre = std::fmax(stats.peakPre, a);
         if (a >= 0.999f) stats.clipPre++;
@@ -1204,6 +1220,7 @@ void Audio::RenderOffline(AudioSynth* s, const AudioFrame& f, const AudioSetting
 }
 void Audio::DestroyOffline(AudioSynth* s) { delete s; }
 void Audio::OfflineWindOnly(AudioSynth* s, bool on) { if (s) s->SetWindOnly(on); }
+int Audio::OfflineEqActiveBands(AudioSynth* s) { return s ? s->EqActive() : 0; }
 AudioStats Audio::OfflineStats(AudioSynth* s, bool reset) {
     if (!s) return {};
     AudioStats r = s->stats; r.samplesLoaded = s->Loaded();

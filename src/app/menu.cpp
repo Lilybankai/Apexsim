@@ -2,6 +2,7 @@
 #include "ui.h"
 #include "imgui.h"
 #include "../core/log.h"
+#include "../audio/graphic_eq.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -86,7 +87,105 @@ void PlaceWindow(const MenuContext& c, float wFrac, float hFrac, float maxW, flo
     ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
 }
 const ImGuiWindowFlags kMenuFlags = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar;
+
+const geq::Preset* kEqPresets = geq::kPresets;
+static_assert(geq::kPresetCount == kAudioEqPresets, "EQ preset count");
 }  // namespace
+
+const char* AudioEqPresetName(int i) { return i >= 0 && i < kAudioEqPresets ? kEqPresets[i].name : ""; }
+void AudioEqApplyPreset(AudioSettings& a, int i) {
+    if (i < 0 || i >= kAudioEqPresets) return;
+    for (int b = 0; b < geq::kBands; b++) a.eq[b] = kEqPresets[i].db[b];
+    a.eqPre = kEqPresets[i].pre; a.eqOn = true;
+}
+
+bool AudioEqWidget(AudioSettings& a) {
+    static_assert(AudioSettings::kEqBands == geq::kBands, "EQ band count");
+    static geq::GraphicEq design(48000);   // UI copy of the audio EQ: draws the exact response it will apply
+    bool ch = false;
+    ImGui::PushID("##eq");
+    ch |= ImGui::Checkbox("Equaliser on", &a.eqOn);
+    for (int i = 0; i < kAudioEqPresets; i++) {
+        ImGui::SameLine();
+        bool match = a.eqOn && std::fabs(a.eqPre - kEqPresets[i].pre) < 1e-6;
+        for (int b = 0; b < geq::kBands && match; b++) match = std::fabs(a.eq[b] - kEqPresets[i].db[b]) < 1e-6;
+        if (match) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.25f, 0.55f, 0.95f, 1));
+        if (ImGui::Button(kEqPresets[i].name)) { AudioEqApplyPreset(a, i); ch = true; }
+        if (match) ImGui::PopStyleColor();
+    }
+    ImGui::SetNextItemWidth(320);
+    ch |= SliderD("Output gain (dB)", a.eqPre, -12, 12, "%+.1f");
+    for (int b = 0; b < geq::kBands; b++) a.eq[b] = Clamp(a.eq[b], -12.0, 12.0);
+    design.SetTargets(a.eq);
+
+    // layout: one column per band; the curve above shares the columns (log frequency axis)
+    const float spacing = 4, avail = ImGui::GetContentRegionAvail().x, axisW = 34;
+    const float colW = std::max(18.0f, std::floor((avail - axisW - spacing * (geq::kBands - 1)) / geq::kBands));
+    const ImVec2 o = ImGui::GetCursorScreenPos();
+    const float x0 = o.x + axisW + colW * 0.5f, x1 = x0 + (geq::kBands - 1) * (colW + spacing);
+    const float curveH = 130, rangeDb = 15;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 c0(o.x + axisW - 4, o.y), c1(x1 + colW * 0.5f + 4, o.y + curveH);
+    dl->AddRectFilled(c0, c1, IM_COL32(14, 18, 26, 235), 4);
+    auto yOf = [&](double db) { return (float)(o.y + curveH * 0.5 - db / rangeDb * (curveH * 0.5 - 8)); };
+    auto xOf = [&](double f) { return (float)(x0 + (x1 - x0) * std::log10(f / 20.0) / 3.0); };
+    for (int g = -12; g <= 12; g += 6) {
+        dl->AddLine(ImVec2(c0.x, yOf(g)), ImVec2(c1.x, yOf(g)), g == 0 ? IM_COL32(120, 130, 150, 150) : IM_COL32(70, 78, 95, 110));
+        char lb[8]; snprintf(lb, sizeof lb, "%+d", g); if (g == 0) snprintf(lb, sizeof lb, "0");
+        dl->AddText(ImVec2(o.x, yOf(g) - 7), IM_COL32(140, 150, 170, 255), lb);
+    }
+    const double fGrid[] = {50, 100, 200, 500, 1000, 2000, 5000, 10000};
+    for (double f : fGrid) dl->AddLine(ImVec2(xOf(f), c0.y + 2), ImVec2(xOf(f), c1.y - 2), IM_COL32(70, 78, 95, 80));
+    // response: the exact designed EQ (all bands interacting) plus the output gain
+    const double pre = a.eqOn ? a.eqPre : 0;
+    ImVec2 pts[160];
+    const int np = 160;
+    for (int i = 0; i < np; i++) {
+        double f = 20 * std::pow(1000.0, i / (np - 1.0)) * (i == np - 1 ? 0.999 : 1.0);
+        double db = (a.eqOn ? design.ResponseDb(f) : 0) + pre;
+        pts[i] = ImVec2(xOf(f), std::clamp(yOf(db), c0.y + 1, c1.y - 1));
+    }
+    dl->PushClipRect(c0, c1, true);
+    dl->AddPolyline(pts, np, a.eqOn ? IM_COL32(90, 200, 255, 255) : IM_COL32(110, 120, 135, 200), 0, 2.5f);
+    for (int b = 0; b < geq::kBands; b++)
+        dl->AddCircleFilled(ImVec2(xOf(geq::kCentre[b]), yOf(a.eq[b] + pre)), 3, a.eqOn ? IM_COL32(255, 200, 90, 230) : IM_COL32(130, 130, 130, 160));
+    dl->PopClipRect();
+    ImGui::Dummy(ImVec2(c1.x - o.x, curveH + 6));
+
+    // sliders
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(spacing, 4));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(2, 3));
+    const float sliderH = 160;
+    ImGui::SetCursorScreenPos(ImVec2(o.x + axisW, ImGui::GetCursorScreenPos().y));
+    const ImVec2 rowTop = ImGui::GetCursorScreenPos();
+    for (int b = 0; b < geq::kBands; b++) {
+        if (b) ImGui::SameLine();
+        ImGui::PushID(b);
+        float v = (float)a.eq[b];
+        if (ImGui::VSliderFloat("##b", ImVec2(colW, sliderH), &v, -12.0f, 12.0f, std::fabs(v) < 0.05f ? "0" : (std::fabs(v - std::round(v)) > 0.05f ? "%+.1f" : "%+.0f"))) {
+            a.eq[b] = std::round(v * 2) / 2;   // 0.5 dB steps
+            ch = true;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s Hz: %+.1f dB\n(right-click: 0 dB)", geq::kLabel[b], a.eq[b]);
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) { a.eq[b] = 0; ch = true; }
+        }
+        ImGui::PopID();
+    }
+    // frequency labels under the columns
+    const float ly = rowTop.y + sliderH + 3;
+    for (int b = 0; b < geq::kBands; b++) {
+        const char* lb = geq::kLabel[b];
+        float tw = ImGui::CalcTextSize(lb).x;
+        float cx = rowTop.x + b * (colW + spacing) + colW * 0.5f;
+        dl->AddText(ImVec2(cx - tw * 0.5f, ly), IM_COL32(170, 180, 200, 255), lb);
+    }
+    ImGui::PopStyleVar(2);
+    ImGui::SetCursorScreenPos(ImVec2(o.x, ly + ImGui::GetTextLineHeight() + 6));
+    ImGui::Dummy(ImVec2(1, 1));
+    ImGui::PopID();
+    return ch;
+}
 
 // ------------------------------------------------------------------------------------------------
 void Menu::Open(Screen s, int tab) {
@@ -256,8 +355,7 @@ void Menu::DisplayPage(MenuContext& c, bool wizard) {
         Hint("The door mirrors re-aim themselves for the seat position. Fine-tune them here:");
         ch |= SliderD("Left mirror: outward (deg)", d.mirrorYawL, -10, 10, "%.1f"); ch |= SliderD("Left mirror: up (deg)", d.mirrorPitchL, -8, 8, "%.1f");
         ch |= SliderD("Right mirror: outward (deg)", d.mirrorYawR, -10, 10, "%.1f"); ch |= SliderD("Right mirror: up (deg)", d.mirrorPitchR, -8, 8, "%.1f");
-        ch |= SliderD("Head motion (g forces)", d.headMotion, 0, 1.5, "%.2f");
-        ch |= SliderD("Camera vibration (road, kerbs, engine)", d.camShake, 0, 2, "%.2f");
+        Hint("Head motion (g forces), body roll / pitch and camera vibration: Settings > Motion.");
         if (ImGui::Button(d.fullscreen ? "Switch to windowed (F11)" : "Switch to fullscreen (F11)")) c.toggleFullscreen = true;
     }
     if (ch) c.settingsChanged = true;
@@ -471,8 +569,39 @@ void Menu::DrawSettings(MenuContext& c, const SimStatus& st) {
             AudioSettings& a = s.audio;
             ImGui::Text("Output: %s", c.audioRunning ? "default playback device" : "no audio device (silent; it is retried automatically)");
             ch |= ImGui::Checkbox("Sound enabled", &a.enabled);
-            ch |= SliderD("Master", a.master, 0, 1.5); ch |= SliderD("Engine", a.engine, 0, 1.5);
-            ch |= SliderD("Tyres (the limit cue)", a.tyres, 0, 1.5); ch |= SliderD("Ambient (road, wind, gearbox, impacts)", a.ambient, 0, 1.5);
+            {   // levels in two columns
+                const float half = ImGui::GetContentRegionAvail().x * 0.5f, x0 = ImGui::GetCursorPosX();
+                ImGui::PushItemWidth(half - 250);
+                ch |= SliderD("Master", a.master, 0, 1.5); ImGui::SameLine(x0 + half); ch |= SliderD("Engine", a.engine, 0, 1.5);
+                ch |= SliderD("Tyres (the limit cue)", a.tyres, 0, 1.5); ImGui::SameLine(x0 + half); ch |= SliderD("Effects (all below)", a.ambient, 0, 1.5);
+                ch |= SliderD("Road roar", a.road, 0, 1.5); ImGui::SameLine(x0 + half); ch |= SliderD("Wind", a.wind, 0, 1.5);
+                ImGui::PopItemWidth();
+                Hint("Effects = road roar, wind, gearbox whine, kerbs, gravel, ABS, impacts.");
+            }
+            ImGui::Separator();
+            Heading("Equaliser");
+            Hint("31 bands (1/3 octave, 20 Hz - 20 kHz), +-12 dB each, on the final mix. Changes are heard immediately; the Esc menu pauses the car (engine at idle), F1 > Audio has the same equaliser while you drive.");
+            ch |= AudioEqWidget(a);
+            ImGui::EndChild(); ImGui::EndTabItem();
+        }
+        if (T("Motion", 6)) {
+            ImGui::BeginChild("##p", ImVec2(0, -56));
+            DisplaySettings& d = s.disp;
+            Hint("On a static rig the view is the only motion cue. The head is a damped spring on the chassis, driven by the g at your eyes: it holds an offset in a long corner or braking zone and slowly recentres. 1 = default strength, 0 = off.");
+            ch |= SliderD("Head motion (overall)", d.headMotion, 0, 2.5, "%.2f");
+            ch |= SliderD("Lateral: sway to the outside of a corner, slight roll", d.headLat, 0, 2.5, "%.2f");
+            ch |= SliderD("Longitudinal: dive under braking, squat under power", d.headLon, 0, 2.5, "%.2f");
+            ch |= SliderD("Vertical: crests, compressions, bumps", d.headVert, 0, 2.5, "%.2f");
+            ImGui::Spacing();
+            ch |= SliderD("Body roll / pitch visibility", d.bodyMotion, 0, 5, "%.2f");
+            Hint("Scales the roll and pitch of the car body on its springs as drawn (the cockpit and the view move together, the horizon tilts). 1 = physical: a GT3 is stiff, about 0.7 deg of roll at 2.4 g and 0.3 deg of dive at 2 g, invisible at the true field of view. 0 = the view stays level with the road.");
+            ImGui::Spacing();
+            ch |= SliderD("Camera vibration (road, kerbs, engine)", d.camShake, 0, 2, "%.2f");
+            if (ImGui::Button("Defaults")) { DisplaySettings def; d.headMotion = def.headMotion; d.headLat = def.headLat; d.headLon = def.headLon; d.headVert = def.headVert; d.bodyMotion = def.bodyMotion; d.camShake = def.camShake; ch = true; }
+            ImGui::SameLine(); if (ImGui::Button("Off (rigid camera)")) { d.headMotion = 0; d.bodyMotion = 1; d.camShake = 0; ch = true; }
+            ImGui::Spacing();
+            const SimStatus& t = st;
+            ImGui::Text("Now: lateral %+.2f g, longitudinal %+.2f g, vertical %.2f g", t.tel.latG, t.tel.longG, t.tel.vertG);
             ImGui::EndChild(); ImGui::EndTabItem();
         }
         ImGui::EndTabBar();

@@ -1,5 +1,8 @@
 #include "settings.h"
 #include "../core/ini.h"
+#include "../core/mathx.h"
+#include <cmath>
+#include <cstdio>
 
 static void BindAxis(Ini& ini, const char* name, AxisBind& b, bool load) {
     std::string s = std::string("bind.") + name;
@@ -21,7 +24,10 @@ static void BindAll(Ini& ini, AppSettings& a, bool load) {
     ini.Bind(s, "seatX", d.seatX, load); ini.Bind(s, "seatY", d.seatY, load); ini.Bind(s, "seatZ", d.seatZ, load);
     ini.Bind(s, "mirrorYawL", d.mirrorYawL, load); ini.Bind(s, "mirrorPitchL", d.mirrorPitchL, load);
     ini.Bind(s, "mirrorYawR", d.mirrorYawR, load); ini.Bind(s, "mirrorPitchR", d.mirrorPitchR, load);
-    ini.Bind(s, "headMotion", d.headMotion, load); ini.Bind(s, "exposure", d.exposure, load);
+    // "headOverall" (not the old "headMotion" key: that scaled a much weaker model, 0.5 = its default)
+    ini.Bind(s, "headOverall", d.headMotion, load); ini.Bind(s, "exposure", d.exposure, load);
+    ini.Bind(s, "headLat", d.headLat, load); ini.Bind(s, "headLon", d.headLon, load); ini.Bind(s, "headVert", d.headVert, load);
+    ini.Bind(s, "bodyMotion", d.bodyMotion, load);
     ini.Bind(s, "camShake", d.camShake, load);
     ini.Bind(s, "quality", d.quality, load); ini.Bind(s, "dynRes", d.dynRes, load); ini.Bind(s, "dynTargetFps", d.dynTargetFps, load);
     ini.Bind(s, "resScale", d.resScale, load); ini.Bind(s, "timeOfDay", d.timeOfDay, load);
@@ -37,6 +43,15 @@ static void BindAll(Ini& ini, AppSettings& a, bool load) {
     auto& au = a.audio; s = "audio";
     ini.Bind(s, "master", au.master, load); ini.Bind(s, "engine", au.engine, load);
     ini.Bind(s, "tyres", au.tyres, load); ini.Bind(s, "ambient", au.ambient, load); ini.Bind(s, "enabled", au.enabled, load);
+    ini.Bind(s, "road", au.road, load); ini.Bind(s, "wind", au.wind, load);
+    s = "audio.eq";   // band01 = 20 Hz ... band31 = 20 kHz (ISO 1/3-octave centres), dB
+    ini.Bind(s, "on", au.eqOn, load); ini.Bind(s, "preamp", au.eqPre, load);
+    for (int b = 0; b < AudioSettings::kEqBands; b++) {
+        char k[16]; snprintf(k, sizeof k, "band%02d", b + 1);
+        ini.Bind(s, k, au.eq[b], load);
+        if (load) au.eq[b] = Clamp(std::isfinite(au.eq[b]) ? au.eq[b] : 0.0, -12.0, 12.0);
+    }
+    if (load) au.eqPre = Clamp(std::isfinite(au.eqPre) ? au.eqPre : 0.0, -12.0, 12.0);
 
     auto& c = a.ctl; s = "controls";
     ini.Bind(s, "wheelBaseRotation", c.wheelBaseRotation, load); ini.Bind(s, "pedalDeadzone", c.pedalDeadzone, load);

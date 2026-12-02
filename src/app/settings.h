@@ -19,7 +19,15 @@ struct DisplaySettings {
     double seatX = 0, seatY = -13.6, seatZ = -1;
     // door mirrors: auto-aimed for the eye point; trims (deg) on top: + yaw = outward, + pitch = up
     double mirrorYawL = 0, mirrorPitchL = 0, mirrorYawR = 0, mirrorPitchR = 0;
-    double headMotion = 0.5;    // G-driven head movement (0 off)
+    // G-driven head motion (static rig: the view is the motion cue). Spring-damper head on the chassis,
+    // driven by the g at the eye (src/sim/head_motion.h). Each channel 0..2.5, 1 = default strength.
+    double headMotion = 1.0;    // overall (0 off)
+    double headLat = 1.0;       // cornering: head sways to the outside of the corner + slight roll
+    double headLon = 1.0;       // braking / acceleration: head surges forward and nods (dive) / back (squat)
+    double headVert = 1.0;      // crests and compressions (Skyline, the Dipper, the Conrod hump), bumps
+    // Body roll / pitch visibility: scales the chassis roll and pitch from the suspension as drawn (car
+    // and view together; 1 = physical, a GT3 only rolls ~0.7 deg at 2.4 g, 0 = horizon-locked to the road)
+    double bodyMotion = 2.5;
     double camShake = 0.5;      // high-frequency camera vibration from road/kerbs/engine (0 off, 1 = strong)
     double exposure = 1.0;
     // graphics

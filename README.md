@@ -130,7 +130,7 @@ It opens fullscreen on the primary display (your 7680×1440 Surround setup); a d
 4. **FFB and rotation:** rotation check (turn the wheel a quarter turn, it must read 90°; **Measure** suggests the right wheelbase rotation if not), **Test pulse** (must turn right), **Calibrate direction**.
 5. **Graphics:** choose a frame-rate goal (60/90/120/144) and run the 3-second GPU test. It measures every preset and picks the highest one that should hold the goal in the busiest bush (1.5× headroom over the grid view), with dynamic resolution on as a safety net.
 
-Everything is reachable later in **Esc > Settings** (Display & FOV, Graphics, Controls, Force feedback, Car, Audio) and **Esc > Controls**. Settings are saved to `apexsim.ini` next to the exe whenever a menu closes and on exit.
+Everything is reachable later in **Esc > Settings** (Display & FOV, Graphics, Controls, Force feedback, Car, Audio with the equaliser, Motion) and **Esc > Controls**. Settings are saved to `apexsim.ini` next to the exe whenever a menu closes and on exit.
 
 ## Keyboard and gamepad
 
@@ -160,6 +160,36 @@ A lap is invalid when all four wheels are beyond the white line and the kerb (th
 ## Sound
 
 All car audio is synthesised while you drive (no recordings needed): the twin-turbo inline-6 with turbo, blow-off, pops, shift and limiter effects; the tyres, which go hiss, scrub, squeal as the slip approaches and passes peak grip (front and rear sound different and are panned); and road, kerb, wind, straight-cut gearbox whine, ABS, impacts and gear clunks. Volumes are in **F1 > Audio**. With no audio device the sim runs silently.
+
+**Levels and equaliser** (**Esc > Settings > Audio**, and the same panel in **F1 > Audio**, which does not pause the car):
+
+- Levels: master, engine, tyres, effects, and road roar and wind inside the effects group.
+- Equaliser: a 31-band graphic EQ on the final mix, after the mix and before the limiter (`src/audio/graphic_eq.h`). It has ISO 1/3-octave centres from 20 Hz to 20 kHz, ±12 dB per band, an output gain of ±12 dB, and presets: Flat (reset), Deep tones (more bass), Less wind / hiss, Headphones.
+  - The live curve above the sliders is the exact response that will be applied. Right-click a slider to zero that band.
+  - Each band is a constant-Q RBJ peaking biquad (1/2-octave bandwidth). Because neighbouring bands overlap, an interaction matrix plus two refinement passes turns the slider curve into filter gains, so the response passes through every slider value: within 0.002 dB at the centres for smooth curves, and within 0.3 dB of the neighbours between centres.
+  - Filter gains glide over 25 ms, so dragging a slider never zippers. A band that is flat and settled is bypassed, so a flat EQ is bit-exact and costs nothing. A full 31-band curve adds about 0.6 % of one core.
+  - The EQ is saved in `apexsim.ini` under `[audio.eq]` (`on`, `preamp`, and `band01`..`band31` for 20 Hz..20 kHz).
+  - `audio_test -eq` runs the checks: centre accuracy at 48 and 44.1 kHz, sine measurements, bit-exact flat, slider-drag zipper energy, decay to zero with no denormals, NaN settings, and CPU.
+
+## Head and body motion (static rig)
+
+On a static rig the view is the only motion cue. **Esc > Settings > Motion** has the controls.
+
+- **Head motion:** an overall strength plus lateral, longitudinal and vertical channels (1 = default, 0 = off). The head is a damped spring on the chassis (`src/sim/head_motion.h`). It is driven by the g at the eye point: the CoG acceleration plus the rotational terms, minus gravity. It runs at 1 kHz in the sim thread and is interpolated like the car pose, so it has no frame-rate jitter.
+  - Each channel has a 15 Hz pre-filter and a high-pass. Sustained g gives a held offset that recentres over about 3.5 s (1.2 s vertical).
+  - Default strengths:
+
+    | Channel | Displacement | Spring | Rotation |
+    |---|---|---|---|
+    | Lateral | 2.5 cm at 2 g | 1.6 Hz | the head rolls toward the outside of the corner, 48°/m of sway |
+    | Longitudinal | 3 cm at 2 g | 1.8 Hz | the head nods forward under braking, 60°/m: the visible dive and squat |
+    | Vertical | 3.5 cm per g change | 2.5 Hz, slightly bouncy | a slight nod at compressions |
+
+  - Soft limits: 7 cm of sway and surge, 5 cm of heave, 4° of roll, 5° of pitch.
+- **Body roll / pitch visibility** (default 2.5): scales the car's suspension roll and pitch as drawn, with the cockpit and the view moving together so the horizon tilts. 1 = physical. A GT3 is stiff: on the autopilot lap it measures 0.7° of roll at 2.4 g and 0.27° of dive, which is invisible at the true FOV. 0 = the view stays level with the road.
+- **Camera vibration:** as before.
+
+`-motionshots` (with `-test -autodrive -shots`) saves pairs of screenshots on the first lap: one with the motion and the next frame with a rigid camera. The pairs are at braking into Hell Corner, the Skyline crest, the Dipper compression, the Conrod hump and the Chase. The numbers go to `shots\log.txt`.
 
 ### Optional engine/tyre/road recordings
 APEXSIM synthesises all car audio procedurally. You can replace parts with your own recordings

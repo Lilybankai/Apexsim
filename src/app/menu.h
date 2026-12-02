@@ -16,6 +16,14 @@ struct DisplayInfo {
 };
 DisplayInfo QueryDisplay(HWND hwnd);
 
+// 31-band graphic equaliser panel (presets, output gain, live response curve, vertical band sliders).
+// Shared by Settings > Audio and the F1 Audio panel (which does not pause the car). Returns true on change.
+bool AudioEqWidget(AudioSettings& a);
+// Presets: 0 Flat, 1 Deep tones (more bass), 2 Less wind / hiss, 3 Headphones
+constexpr int kAudioEqPresets = 4;
+const char* AudioEqPresetName(int i);
+void AudioEqApplyPreset(AudioSettings& a, int i);
+
 struct MenuContext {
     Sim* sim = nullptr;
     AppSettings* settings = nullptr;

@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <filesystem>
 #include "../src/audio/audio_frame.h"
+#include "../src/audio/graphic_eq.h"
+#include <xmmintrin.h>
 #include "../src/sim/autopilot.h"
 #include "../src/core/ini.h"
 
@@ -526,6 +528,170 @@ static void Robustness() {
            finite && st.clipPost == 0 ? "PASS" : "FAIL");
     b.Done();
     AudioSynth* nul = nullptr; float tmp[8]; Audio::RenderOffline(nul, AudioFrame(), AudioSettings(), tmp, 4);
+}
+
+// ---------------- master graphic EQ (graphic_eq.h + the synth's master chain) ----------------
+namespace eqt {
+struct Hp {   // RBJ high-pass biquad (measurement only)
+    double b0, b1, b2, a1, a2, z1 = 0, z2 = 0;
+    Hp(double fc, double fs) { double w = 2 * kPi * fc / fs, al = std::sin(w) / (2 * 0.7071), c = std::cos(w), a0 = 1 + al;
+                               b0 = (1 + c) / 2 / a0; b1 = -(1 + c) / a0; b2 = b0; a1 = -2 * c / a0; a2 = (1 - al) / a0; }
+    double Tick(double x) { double y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; return y; }
+};
+// Sine through a fresh EQ (stereo, 32-sample blocks like the synth, gains settled), gain in dB
+static double SineGainDb(const double* tgt, double f, double fs) {
+    geq::GraphicEq e(fs); e.SetTargets(tgt);
+    std::vector<float> b(64);
+    double ph = 0, si = 0, so = 0; const int nb = (int)(fs * 0.6 / 32);
+    for (int k = 0; k < nb; k++) {
+        for (int i = 0; i < 32; i++) { float x = (float)(0.25 * std::sin(ph)); ph += 2 * kPi * f / fs; b[2 * i] = b[2 * i + 1] = x; if (k > nb / 2) si += (double)x * x; }
+        e.Process(b.data(), 32, 1.0);
+        if (k > nb / 2) for (int i = 0; i < 32; i++) so += (double)b[2 * i] * b[2 * i];
+    }
+    return 10 * std::log10(so / si);
+}
+}
+
+static void EqChecks() {
+    printf("\n== Master graphic EQ: 31 bands, ISO 1/3-octave 20 Hz - 20 kHz, +-12 dB, constant-Q (1/2-octave RBJ peaking), interaction-corrected ==\n");
+    int fails = 0;
+    const unsigned csr = _mm_getcsr(); _mm_setcsr(csr | 0x8040);   // as the synth runs it (FTZ + DAZ)
+    // 1) designed response at the band centres vs the slider curve (exact magnitude), presets + random curves
+    for (double fs : {48000.0, 44100.0}) {
+        geq::GraphicEq e(fs);
+        double worstP = 0, worstS = 0, worstR = 0, ripP = 0;
+        for (int p = 0; p < geq::kPresetCount; p++) {
+            e.SetTargets(geq::kPresets[p].db);
+            for (int b = 0; b < e.Bands(); b++) worstP = std::max(worstP, std::fabs(e.ResponseDb(geq::kCentre[b]) - geq::kPresets[p].db[b]));
+            for (int b = 0; b + 1 < e.Bands(); b++) {   // between centres: within the two neighbours (+-0.75 dB)
+                double fm = std::sqrt(geq::kCentre[b] * geq::kCentre[b + 1]), r = e.ResponseDb(fm);
+                double lo = std::min(geq::kPresets[p].db[b], geq::kPresets[p].db[b + 1]), hi = std::max(geq::kPresets[p].db[b], geq::kPresets[p].db[b + 1]);
+                ripP = std::max(ripP, std::max(lo - r, r - hi));
+            }
+        }
+        uint32_t seed = 12345;
+        auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return (seed >> 8) / 16777216.0; };
+        for (int k = 0; k < 60; k++) {   // smooth curves: a random walk, steps up to 4 dB per third
+            double t[geq::kBands], v = (rnd() * 2 - 1) * 8;
+            for (int b = 0; b < geq::kBands; b++) { v = Clamp(v + (rnd() * 2 - 1) * 4, -12.0, 12.0); t[b] = std::round(v * 2) / 2; }
+            e.SetTargets(t);
+            for (int b = 0; b < e.Bands(); b++) worstS = std::max(worstS, std::fabs(e.ResponseDb(geq::kCentre[b]) - t[b]));
+        }
+        for (int k = 0; k < 30; k++) {   // anything goes (adjacent sliders up to 24 dB apart)
+            double t[geq::kBands];
+            for (int b = 0; b < geq::kBands; b++) t[b] = std::round((rnd() * 2 - 1) * 12);
+            e.SetTargets(t);
+            for (int b = 0; b < e.Bands(); b++) worstR = std::max(worstR, std::fabs(e.ResponseDb(geq::kCentre[b]) - t[b]));
+        }
+        bool ok = worstP < 0.5 && worstS < 0.5 && ripP < 0.75;
+        fails += !ok;
+        printf("  %5.0f Hz: centre error presets %.3f dB, 60 smooth random curves %.3f dB (target < 0.5), 30 jagged random curves %.2f dB (info); presets between centres %.2f dB outside the neighbours -> %s\n",
+               fs, worstP, worstS, worstR, ripP, ok ? "PASS" : "FAIL");
+    }
+    // 2) measured: sines through the real processing (stereo blocks of 32), Deep tones + Less wind / hiss
+    {
+        double worst = 0;
+        for (int p : {1, 2, 3})
+            for (int b = 0; b < geq::kBands; b += 2) worst = std::max(worst, std::fabs(eqt::SineGainDb(geq::kPresets[p].db, geq::kCentre[b], FS) - geq::kPresets[p].db[b]));
+        bool ok = worst < 0.5; fails += !ok;
+        printf("  measured with sines (3 presets, 16 centres each): worst error %.3f dB -> %s\n", worst, ok ? "PASS" : "FAIL");
+    }
+    // 3) flat = bypassed = bit-exact; after a curve is reset to flat the bands glide out and bypass again
+    {
+        geq::GraphicEq e(FS); double z[geq::kBands] = {}; e.SetTargets(z);
+        std::vector<float> a(2 * 4800), b; uint32_t s = 7;
+        for (auto& x : a) { s = s * 1664525u + 1013904223u; x = ((s >> 8) / 16777216.f * 2 - 1) * 0.5f; }
+        b = a; for (int i = 0; i + 32 <= 4800; i += 32) e.Process(&b[2 * i], 32, 0.026);
+        double md = 0; for (size_t i = 0; i < a.size(); i++) md = std::max(md, (double)std::fabs(a[i] - b[i]));
+        e.SetTargets(geq::kPresets[1].db);
+        std::vector<float> c(2 * 32, 0.1f);
+        for (int k = 0; k < 200; k++) e.Process(c.data(), 32, 0.026);
+        int act = e.ActiveBands();
+        e.SetTargets(z);
+        int blocks = 0; while (e.ActiveBands() > 0 && blocks < 3000) { e.Process(c.data(), 32, 0.026); blocks++; }
+        bool ok = md == 0 && act > 0 && e.ActiveBands() == 0;
+        fails += !ok;
+        printf("  flat: max sample difference %.3g (bit-exact bypass); curve on: %d bands active; back to flat: all bypassed after %.0f ms -> %s\n",
+               md, act, blocks * 32 * 1000.0 / FS, ok ? "PASS" : "FAIL");
+    }
+    // 4) dragging a slider: 1 kHz sine while the 1 kHz band is dragged -12 -> +12 -> -12 dB in 1 dB steps every
+    //    16 ms (a 60 fps UI). Energy above 4 kHz (8th-order high-pass) relative to the signal: zipper / clicks.
+    {
+        auto run = [&](double smooth) {
+            geq::GraphicEq e(FS); double t[geq::kBands] = {};
+            std::vector<float> b(64); double ph = 0, eh = 0, ea = 0;
+            eqt::Hp hp[4] = {{4000, FS}, {4000, FS}, {4000, FS}, {4000, FS}};
+            int step = 0; double v = -12, dir = 1;
+            for (int k = 0; k < FS * 4 / 32; k++) {
+                if (k % 24 == 0 && step < 48) { t[17] = v; e.SetTargets(t); v += dir; if (v > 12) { v = 12; dir = -1; } step++; }
+                for (int i = 0; i < 32; i++) { float x = (float)(0.2 * std::sin(ph)); ph += 2 * kPi * 1000 / FS; b[2 * i] = b[2 * i + 1] = x; }
+                e.Process(b.data(), 32, smooth);
+                for (int i = 0; i < 32; i++) {
+                    double y = b[2 * i], h = y; for (auto& f : hp) h = f.Tick(h);
+                    if (k > 50) { eh += h * h; ea += y * y; }
+                }
+            }
+            return 10 * std::log10(eh / ea + 1e-30);
+        };
+        double sm = run(1 - std::exp(-32.0 / FS / 0.025)), raw = run(1.0);
+        bool ok = sm < -80 && sm < raw;
+        fails += !ok;
+        printf("  slider drag on a 1 kHz tone: energy above 4 kHz %.1f dB (smoothed) vs %.1f dB (coefficients stepped per UI frame) -> %s\n", sm, raw, ok ? "PASS" : "FAIL");
+    }
+    // 5) denormals / decay: an impulse into 31 boosted bands, then 30 s of silence: output decays to exact zero
+    //    (FTZ/DAZ as the synth sets them) and the silent tail costs no more than signal
+    {
+        geq::GraphicEq e(FS); double t[geq::kBands]; for (int b = 0; b < geq::kBands; b++) t[b] = (b % 2) ? 9 : -6; e.SetTargets(t);
+        std::vector<float> blk(64, 0.f); bool finite = true; double last = 0;
+        blk[0] = blk[1] = 1.f;
+        auto t0 = std::chrono::high_resolution_clock::now();
+        for (int k = 0; k < FS * 30 / 32; k++) {
+            e.Process(blk.data(), 32, 0.026);
+            for (int i = 0; i < 64; i++) { finite &= std::isfinite(blk[i]) != 0; last = blk[i]; }
+            std::fill(blk.begin(), blk.end(), 0.f);
+        }
+        double tail = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count();
+        std::vector<float> nb(64); uint32_t s = 3;
+        auto t1 = std::chrono::high_resolution_clock::now();
+        for (int k = 0; k < FS * 30 / 32; k++) {
+            for (auto& x : nb) { s = s * 1664525u + 1013904223u; x = ((s >> 8) / 16777216.f * 2 - 1) * 0.3f; }
+            e.Process(nb.data(), 32, 0.026);
+        }
+        double sig = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t1).count();
+        bool ok = finite && last == 0 && tail < sig * 1.5 + 0.01;
+        fails += !ok;
+        printf("  impulse + 30 s silence: finite %s, final sample %.3g, tail %.1f ms vs noise %.1f ms for 30 s (31 active bands: %.2f%% of a core) -> %s\n",
+               finite ? "yes" : "NO", last, tail * 1000, sig * 1000, sig / 30 * 100, ok ? "PASS" : "FAIL");
+    }
+    _mm_setcsr(csr);
+    // 6) through the synth: flat EQ on == EQ off bit-exact, CPU cost of a full 31-band curve, garbage settings
+    {
+        Bus a, b, c; a.Init(1, 1, 1); b.Init(1, 1, 1); c.Init(1, 1, 1);
+        a.set.eqOn = false; b.set.eqOn = true;
+        c.set.eqOn = true; for (int k = 0; k < geq::kBands; k++) c.set.eq[k] = (k % 3) - 1.0 + geq::kPresets[1].db[k];
+        AudioFrame f = BaseFrame(); f.rpm = 6000; f.throttle = 1; f.pedal = 1; f.speed = 50;
+        double ta = 0, tc = 0;
+        for (int k = 0; k < 4000; k++) {
+            auto t0 = std::chrono::high_resolution_clock::now(); a.Render(f, SPT);
+            auto t1 = std::chrono::high_resolution_clock::now(); b.Render(f, SPT);
+            auto t2 = std::chrono::high_resolution_clock::now(); c.Render(f, SPT);
+            auto t3 = std::chrono::high_resolution_clock::now();
+            ta += std::chrono::duration<double>(t1 - t0).count(); tc += std::chrono::duration<double>(t3 - t2).count();
+        }
+        double md = 0; for (size_t i = 0; i < a.pcm.size(); i++) md = std::max(md, (double)std::fabs(a.pcm[i] - b.pcm[i]));
+        int act = Audio::OfflineEqActiveBands(c.s);
+        // garbage EQ settings must stay finite and limited
+        AudioSettings g = c.set; volatile double big = 1e300; g.eq[3] = big * big; g.eq[9] = -1e9; g.eqPre = big * big - big * big; c.set = g;
+        size_t g0 = c.pcm.size(); for (int k = 0; k < 300; k++) c.Render(f, SPT);
+        bool fin = true; for (size_t i = g0; i < c.pcm.size(); i++) fin &= std::isfinite(c.pcm[i]) != 0;
+        AudioStats sc = Audio::OfflineStats(c.s, false);
+        bool ok = md == 0 && act == geq::kBands && fin && sc.clipPost == 0 && sc.nanCount == 0;
+        fails += !ok;
+        printf("  synth: flat EQ vs EQ off max difference %.3g (bit-exact); 31-band curve: %d bands active, synth CPU %.2f%% -> %.2f%% of a core (+%.2f%%); NaN/Inf EQ settings: finite %s, clip after limiter %llu -> %s\n",
+               md, act, ta / 4.0 * 100, tc / 4.0 * 100, (tc - ta) / 4.0 * 100, fin ? "yes" : "NO", (unsigned long long)sc.clipPost, ok ? "PASS" : "FAIL");
+        a.Done(); b.Done(); c.Done();
+    }
+    printf("  EQ checks: %s\n", fails ? "FAIL" : "PASS");
 }
 
 // ---------------- optional recordings: generated test set (never real recordings) ----------------
@@ -1111,6 +1277,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "-device")) return DeviceTest();
         if (!strcmp(argv[i], "-noise")) { NoiseChecks(); RealSetChecks(); return 0; }
         if (!strcmp(argv[i], "-wind")) { WindChecks(); return 0; }
+        if (!strcmp(argv[i], "-eq")) { EqChecks(); return 0; }
         if (!strcmp(argv[i], "-granular")) { GranularChecks(true); return 0; }   // + writes the preview WAVs
         if (!strcmp(argv[i], "-wav") && i + 1 < argc) wav = argv[++i];
     }
@@ -1157,6 +1324,7 @@ int main(int argc, char** argv) {
     AmbientChecks();
     WindChecks();
     Robustness();
+    EqChecks();
     SampleChecks();
     NoiseChecks();
     RealSetChecks();

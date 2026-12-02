@@ -55,6 +55,7 @@ RenderState Sim::Sample() {
         r.spin[k] = a.spin[k] + ds * u;
     }
     r.accelLocal = a.accelLocal + (b.accelLocal - a.accelLocal) * u;
+    r.headD = a.headD + (b.headD - a.headD) * u;
     return r;
 }
 
@@ -173,7 +174,7 @@ void Sim::Run() {
             bool restart = restartReq_.exchange(false);
             if (doReset || restart) {
                 car_.Reset(track_->startPos, track_->startYaw);
-                vsteer_.Reset(); ashift_.Reset();
+                vsteer_.Reset(); ashift_.Reset(); head_.Reset();
                 lastS = -1; halfway = false; lapStart = simTime_;
                 std::fill(curTrace.begin(), curTrace.end(), -1.f); cutThisLap = false; offT = 0;
                 std::lock_guard<std::mutex> g(stM_);
@@ -217,7 +218,7 @@ void Sim::Run() {
                 bool noProgress = autodrive_ && simTime_ - progT > 8;
                 if (flipTimer > 2 || behindTimer > 0.5 || stuckTimer > 3 || noProgress) {
                     V3 fw; V3 p = track_->At(gh.s, 0, &fw);
-                    car_.Reset(p, std::atan2(fw.x, fw.z));
+                    car_.Reset(p, std::atan2(fw.x, fw.z)); head_.Reset();
                     flipTimer = behindTimer = stuckTimer = 0; progS = gh.s; progT = simTime_;
                     std::lock_guard<std::mutex> g(stM_); st_.resets++; st_.lapValid = false;
                 }
@@ -303,6 +304,8 @@ void Sim::Run() {
             }
             prevVel = car_.vel; havePrev = true;
             r.accelLocal = accS;
+            head_.Step(car_.vel, car_.angVel, car_.rot, V3{cp.eyeX, cp.eyeY, cp.eyeZ}, dt, paused);
+            r.headD = head_.d;
             // camera vibration source: high-passed suspension velocity (road texture, kerb ridges, bumps)
             {
                 double e = 0;

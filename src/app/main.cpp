@@ -356,6 +356,13 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     double devChangeT = -1, audioCheckT = QpcSeconds(), devLogT = QpcSeconds() + 1.5;
     bool pausedByMinimize = false;
     int uiShot = 0; double uiShotT = QpcSeconds() + 1.5;
+    // -motionshots (with -shots on Bathurst): at the peak of a cue (braking into Hell Corner, the Dipper
+    // compression, the Chase) one shot with head + body motion, the next frame the same place with a rigid
+    // camera (no head motion, physical body roll/pitch), and the numbers in the log.
+    const bool motionShots = flag(L"-motionshots");
+    bool motionShotRigid = false; int motionShotIdx = 0; double motionPk = 0; int motionPkFrames = 0;
+    struct HeadView { V3 hm; double headRoll = 0, headPitch = 0, bodyRoll = 0, bodyPitch = 0, physRoll = 0, physPitch = 0; } lastHead;
+    double headMax[7] = {};   // run maxima: |sway| |heave| |surge| (m), |head roll| |head pitch| |body roll| |body pitch| (deg)
 
     // Device lost (driver reset / GPU removed): rebuild the renderer, the GPU side of the scene and ImGui's DX11 backend.
     auto rebuildRenderer = [&]() -> bool {
@@ -470,22 +477,55 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         SimStatus st = sim.Status();
         lastSt = st;
 
-        // camera: eye in the car + seat offsets + G-driven head motion
+        // camera: eye in the car + seat offsets + head motion + body roll / pitch visibility
         const DisplaySettings& d = settings.disp;
+        const bool rigidCam = motionShotRigid;   // -motionshots: the comparison frame without any of it
+        // Body roll / pitch visibility: the chassis roll and pitch from the suspension (a GT3 is stiff: ~0.7 deg
+        // of roll at 2.4 g, ~0.3 deg of dive at 2 g, invisible at the true FOV) scaled as drawn, car and view
+        // together, about a pivot near the roll centre under the CoG. 1 = physical, 0 = view locked to the road
+        // plane. Soft-limited (kerbs). Only the drawn pose changes; the wheels are seen only in the mirrors.
+        double bodyRollDeg = 0, bodyPitchDeg = 0, physRollDeg = 0, physPitchDeg = 0;
+        {
+            const double kb = (rigidCam ? 1.0 : Clamp(d.bodyMotion, 0.0, 5.0)) - 1;
+            const double trk = 0.5 * (cp.front.track + cp.rear.track);
+            const double rollZ = -std::atan(((rs.travel[FR] + rs.travel[RR]) - (rs.travel[FL] + rs.travel[RL])) * 0.5 / trk);   // + = rolled left
+            const double pitchX = std::atan(((rs.travel[FL] + rs.travel[FR]) - (rs.travel[RL] + rs.travel[RR])) * 0.5 / cp.wheelbase); // + = nose down
+            const double eR = 2.5 * kDeg * std::tanh(kb * rollZ / (2.5 * kDeg)), eP = 2.0 * kDeg * std::tanh(kb * pitchX / (2.0 * kDeg));
+            bodyRollDeg = (rollZ + eR) / kDeg; bodyPitchDeg = (pitchX + eP) / kDeg; physRollDeg = rollZ / kDeg; physPitchDeg = pitchX / kDeg;
+            if (std::fabs(eR) + std::fabs(eP) > 1e-7) {
+                const Quat E = Quat::AxisAngle({1, 0, 0}, eP) * Quat::AxisAngle({0, 0, 1}, eR);
+                const V3 P{0, 0.08 - cp.cogHeight, 0};
+                rs.pos = rs.pos + rs.rot.Rot(P - E.Rot(P));
+                rs.rot = rs.rot * E;
+            }
+        }
         const V3 eyeB = scene.EyeBase(cp);   // the real car model has its own eye point (M6)
         V3 eyeL{eyeB.x + d.seatX / 100, eyeB.y + d.seatY / 100, eyeB.z + d.seatZ / 100};
-        V3 hm = rs.accelLocal * (-0.0016 * d.headMotion);
-        hm = V3{Clamp(hm.x, -0.04, 0.04), Clamp(hm.y * 0.5, -0.02, 0.02), Clamp(hm.z, -0.04, 0.04)};
+        // Head motion: spring-damper head driven by the g at the eye (src/sim/head_motion.h, 1 kHz in the sim
+        // thread, interpolated like the car pose). Per-channel strengths; the head pivots on the neck, so
+        // sway rolls it toward the outside of the corner (+ about Z = roll left), surge nods it (forward under
+        // braking = the view pitches down: the visible "dive"; back under power = "squat"), and a compression
+        // nods it slightly. Soft limits: 7 cm sway / surge, 5 cm heave, 4 deg roll, 5 deg pitch.
+        const double hmAll = rigidCam ? 0.0 : Clamp(d.headMotion, 0.0, 2.5);
+        auto soft = [](double x, double L) { return L * std::tanh(x / L); };
+        const V3 hd{rs.headD.x * Clamp(d.headLat, 0.0, 2.5) * hmAll, rs.headD.y * Clamp(d.headVert, 0.0, 2.5) * hmAll, rs.headD.z * Clamp(d.headLon, 0.0, 2.5) * hmAll};
+        const double headRollDeg = soft(-48 * hd.x, 4.0), headPitchDeg = soft(60 * hd.z - 40 * hd.y, 5.0);
+        V3 hm{soft(hd.x, 0.07), soft(hd.y, 0.05), soft(hd.z, 0.07)};
+        Quat headRot = rs.rot * Quat::AxisAngle({1, 0, 0}, headPitchDeg * kDeg) * Quat::AxisAngle({0, 0, 1}, headRollDeg * kDeg);
+        lastHead = {hm, headRollDeg, headPitchDeg, bodyRollDeg, bodyPitchDeg, physRollDeg, physPitchDeg};
+        if (!rigidCam) {
+            const double hv[7] = {hm.x, hm.y, hm.z, headRollDeg, headPitchDeg, bodyRollDeg, bodyPitchDeg};
+            for (int k = 0; k < 7; k++) headMax[k] = std::max(headMax[k], std::fabs(hv[k]));
+        }
         // high-frequency camera vibration: road / kerb texture (high-passed suspension velocity from the
         // sim), a speed-scaled floor (tyre roar, aero buffeting) and a little engine buzz. Tiny rotations:
         // on screen they read as speed and surface, especially on triples. 0 = off.
-        Quat headRot = rs.rot;
-        if (d.camShake > 0) {
+        if (d.camShake > 0 && !rigidCam) {
             auto n = [&](double s) { return 0.5 * std::sin(2 * kPi * 17.3 * now + s) + 0.3 * std::sin(2 * kPi * 23.9 * now + 2.1 * s) + 0.2 * std::sin(2 * kPi * 31.7 * now + 3.7 * s); };
             double road = Clamp(rs.vibRoad / 0.08, 0.0, 2.0), spd = Clamp(rs.speed / 80, 0.0, 1.2);
             double ampDeg = d.camShake * (0.05 * road + 0.010 * spd + 0.006 * rs.throttle * rs.rpm / 7400);
             hm.y += d.camShake * 0.0012 * road * n(4.2);
-            headRot = rs.rot * Quat::AxisAngle({1, 0, 0}, ampDeg * kDeg * n(0.0)) * Quat::AxisAngle({0, 0, 1}, 0.6 * ampDeg * kDeg * n(1.3));
+            headRot = headRot * Quat::AxisAngle({1, 0, 0}, ampDeg * kDeg * n(0.0)) * Quat::AxisAngle({0, 0, 1}, 0.6 * ampDeg * kDeg * n(1.3));
         }
         V3 eyeW = rs.pos + rs.rot.Rot(eyeL + hm);
         if (camYaw != 0 || camPitch != 0) headRot = headRot * Quat::AxisAngle({0, 1, 0}, camYaw * kDeg) * Quat::AxisAngle({1, 0, 0}, camPitch * kDeg);
@@ -581,7 +621,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
             struct UiStep { const wchar_t* name; int screen; int arg; };
             static const UiStep steps[] = {
                 {L"main_menu", 1, 0}, {L"settings_display", 2, 0}, {L"settings_graphics", 2, 1}, {L"settings_controls", 2, 2},
-                {L"settings_ffb", 2, 3}, {L"controls", 3, 0}, {L"wizard0_welcome", 4, 0}, {L"wizard1_screen", 4, 1},
+                {L"settings_ffb", 2, 3}, {L"settings_audio_eq", 2, 5}, {L"settings_motion", 2, 6}, {L"controls", 3, 0}, {L"wizard0_welcome", 4, 0}, {L"wizard1_screen", 4, 1},
                 {L"wizard2_wheel", 4, 2}, {L"wizard3_ffb", 4, 3}, {L"wizard4_graphics", 4, 4}, {L"wizard4_benchmark", 5, 4}, {L"hud", 0, 0}};
             const int nSteps = (int)(sizeof steps / sizeof steps[0]);
             static int phase = 0;   // 0: set up the screen, 1: shoot
@@ -590,7 +630,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
                 const UiStep& u = steps[uiShot];
                 if (u.screen == 0) menu.Close();
                 else if (u.screen == 1) menu.Open(Menu::Screen::Main);
-                else if (u.screen == 2) { menu.Open(Menu::Screen::Main); menu.Open(Menu::Screen::Settings, u.arg); }
+                else if (u.screen == 2) {
+                    menu.Open(Menu::Screen::Main); menu.Open(Menu::Screen::Settings, u.arg);
+                    if (u.arg == 5) { AudioEqApplyPreset(settings.audio, 1); audio.SetSettings(settings.audio); }   // show a curve (test runs never save)
+                }
                 else if (u.screen == 3) { menu.Open(Menu::Screen::Main); menu.Open(Menu::Screen::Controls); }
                 else if (u.screen == 4) { if (menu.Current() != Menu::Screen::Wizard) menu.Open(Menu::Screen::Wizard); menu.SetWizardStep(u.arg); }
                 else if (u.screen == 5) { menu.SetWizardStep(4); menu.StartBenchmark(mc); }
@@ -616,6 +659,36 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
                 static bool dumped = false;
                 if (!dumped && autodrive && el > 2 && sim.DumpProfile("shots\\profile.csv")) {
                     dumped = true; fprintf(tlog, "autopilot predicted lap %.2f s\n", st.predictedLap);
+                }
+            }
+            if (motionShots && !flatTest) {
+                // cue: 0 braking (-long g), 1 crest (1 - vert g), 2 compression (vert g - 1), 3 cornering (|lat g|);
+                // shot once the cue has been above its threshold for `hold` s (the head lags the car)
+                struct MotionAt { double s0, s1; const wchar_t* name; int metric; double minPk, hold; };
+                static const MotionAt mp[] = {{200, 420, L"hell_braking", 0, 0.9, 0.25}, {3260, 3380, L"skyline_crest", 1, 0.40, 0.10},
+                                              {3500, 3620, L"dipper", 2, 0.10, 0.05}, {4550, 4800, L"conrod_hump", 1, 0.35, 0.10}, {5480, 5660, L"chase", 3, 1.35, 0.35}};
+                static double cueT = -1;
+                const int nMp = (int)(sizeof mp / sizeof mp[0]);
+                if (motionShotRigid) {   // this frame was drawn with the rigid camera
+                    wchar_t p[96]; swprintf(p, 96, L"shots\\motion%d_%s_rigid.png", motionShotIdx, mp[motionShotIdx].name);
+                    gR.SaveScreenshot(p);
+                    motionShotRigid = false; motionShotIdx++; motionPk = 0; motionPkFrames = 0;
+                } else if (motionShotIdx < nMp && st.laps == 0) {
+                    const MotionAt& m = mp[motionShotIdx];
+                    if (st.trackS > m.s1 + 200 && st.trackS < m.s1 + 600) { motionShotIdx++; motionPk = 0; }   // missed
+                    else if (st.trackS >= m.s0 && st.trackS <= m.s1) {
+                        const double v = m.metric == 0 ? -st.tel.longG : m.metric == 1 ? 1 - st.tel.vertG : m.metric == 2 ? st.tel.vertG - 1 : std::fabs(st.tel.latG);
+                        if (v < m.minPk) cueT = -1; else if (cueT < 0) cueT = el;
+                        if (cueT >= 0 && el - cueT >= m.hold) {
+                            cueT = -1;
+                            wchar_t p[96]; swprintf(p, 96, L"shots\\motion%d_%s.png", motionShotIdx, m.name);
+                            gR.SaveScreenshot(p);
+                            if (tlog) fprintf(tlog, "motionshot %ls: s=%.0f v=%.0f km/h lat=%.2f long=%.2f vert=%.2f g | head sway %+.1f heave %+.1f surge %+.1f cm, roll %+.2f pitch %+.2f deg | body roll %+.2f pitch %+.2f deg (physical %+.2f / %+.2f)\n",
+                                              m.name, st.trackS, st.tel.speed * 3.6, st.tel.latG, st.tel.longG, st.tel.vertG, lastHead.hm.x * 100, lastHead.hm.y * 100, lastHead.hm.z * 100,
+                                              lastHead.headRoll, lastHead.headPitch, lastHead.bodyRoll, lastHead.bodyPitch, lastHead.physRoll, lastHead.physPitch);
+                            motionShotRigid = true;
+                        }
+                    }
                 }
             }
             if (frameSeq && seqN < 12 && el > 9.0) {   // -frameseq: 12 consecutive frames (vegetation popping check)
@@ -691,6 +764,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     audio.Shutdown();
     if (!test) settings.Save();
     Log("session: laps %d, last %.3f, session best %.3f, personal best %.3f, cuts %d, wall hits %d", lastSt.laps, lastSt.lastLap, lastSt.bestLap, lastSt.pbLap, lastSt.cuts, lastSt.tel.wallHits);
+    if (tlog) fprintf(tlog, "head motion maxima: sway %.1f heave %.1f surge %.1f cm, head roll %.2f pitch %.2f deg, body roll %.2f pitch %.2f deg (as drawn)\n",
+                      headMax[0] * 100, headMax[1] * 100, headMax[2] * 100, headMax[3], headMax[4], headMax[5], headMax[6]);
     if (tlog) { fprintf(tlog, "final: laps=%d last=%.3f best=%.3f wallHits=%d resets=%d predicted=%.2f predictedFullGrip=%.2f audio=%d cuts=%d lastValid=%d\n", lastSt.laps, lastSt.lastLap, lastSt.bestLap, lastSt.tel.wallHits, lastSt.resets, lastSt.predictedLap, lastSt.predictedFullLap, (int)ui.audioRunning, lastSt.cuts, (int)lastSt.lastLapValid); fclose(tlog); }
     ImGui_ImplDX11_Shutdown(); ImGui_ImplWin32_Shutdown(); ImGui::DestroyContext();
     gR.Shutdown();

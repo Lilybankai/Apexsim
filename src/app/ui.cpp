@@ -1,4 +1,5 @@
 #include "ui.h"
+#include "menu.h"
 #include "imgui.h"
 #include <cstdio>
 #include <cmath>
@@ -254,7 +255,10 @@ void UiDrawPanels(UiContext& c, const SimStatus& st) {
             ch |= SliderD("Seat left/right (cm)", d.seatX, -15, 15, "%.1f");
             ch |= SliderD("Seat up/down (cm)", d.seatY, -15, 15, "%.1f");
             ch |= SliderD("Seat fore/aft (cm)", d.seatZ, -20, 20, "%.1f");
-            ch |= SliderD("Head motion", d.headMotion, 0, 1.5, "%.2f");
+            ch |= SliderD("Head motion (overall)", d.headMotion, 0, 2.5, "%.2f");
+            ch |= SliderD("  lateral", d.headLat, 0, 2.5, "%.2f");
+            ch |= SliderD("  longitudinal", d.headLon, 0, 2.5, "%.2f"); ch |= SliderD("  vertical", d.headVert, 0, 2.5, "%.2f");
+            ch |= SliderD("Body roll / pitch visibility", d.bodyMotion, 0, 5, "%.2f");
             ch |= SliderD("Camera vibration (road, kerbs, engine)", d.camShake, 0, 2, "%.2f");
             ch |= SliderD("Exposure", d.exposure, 0.3, 2.5, "%.2f");
             ch |= ImGui::Checkbox("V-sync", &d.vsync);
@@ -286,7 +290,10 @@ void UiDrawPanels(UiContext& c, const SimStatus& st) {
             ch |= SliderD("Engine", a.engine, 0, 1.5, "%.2f");
             ch |= SliderD("Tyres (the limit cue)", a.tyres, 0, 1.5, "%.2f");
             ch |= SliderD("Ambient (road, wind, gearbox, impacts)", a.ambient, 0, 1.5, "%.2f");
+            ch |= SliderD("  road roar", a.road, 0, 1.5, "%.2f"); ch |= SliderD("  wind", a.wind, 0, 1.5, "%.2f");
             ImGui::TextDisabled("Tyres: hiss -> scrub -> squeal as the slip approaches and passes the peak grip.");
+            ImGui::Separator();
+            ch |= AudioEqWidget(a);
             ImGui::EndTabItem();
         }
         // ---------------- Car ----------------

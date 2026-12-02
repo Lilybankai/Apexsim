@@ -538,6 +538,67 @@ static void TestSurfaceGrip() {
            e[0], e[1], e[2], maxAbs * 1000, ok2 ? "PASS" : "FAIL");
 }
 
+// G envelope of one autopilot lap (the last one): per-corner lateral peaks, per-zone braking peaks,
+// acceleration by gear, vertical g over the crests/compressions, body roll/pitch from the suspension.
+// Accelerations are the chassis acceleration at the CoG, low-passed at ~8 Hz (what a driver's body
+// feels as "g", not tyre/kerb vibration).
+struct GStats {
+    struct Ev { double s = 0, kmh = 0, pk = 0, kmhIn = 0; };
+    std::vector<Ev> corners, brakes;
+    double accelByGear[8] = {}, kmhByGear[8] = {};
+    double vMin[4] = {9, 9, 9, 9}, vMax[4] = {-9, -9, -9, -9}, vS[4][2] = {};   // skyline, dipper, conrod hump, whole lap
+    double rollMax = 0, rollAtG = 0, pitchDive = 0, pitchSquat = 0;
+    double lat = 0, lon = 0, vert = 1; V3 prevV; bool have = false;
+    bool inC = false, inB = false; Ev cur, curB;
+    void Tick(const Car& c, double s, double dt) {
+        if (have) {
+            V3 a = (c.vel - prevV) / dt;
+            double k = 1 - std::exp(-dt * 2 * kPi * 8);
+            lat += k * (Dot(a, c.Right()) / 9.81 - lat);
+            lon += k * (Dot(a, c.Fwd()) / 9.81 - lon);
+            vert += k * (Dot(a, c.Up()) / 9.81 + c.Up().y - vert);
+        }
+        prevV = c.vel; have = true;
+        const double kmh = c.tel.speed * 3.6;
+        const double al = std::fabs(lat);
+        if (!inC && al > 0.9) { inC = true; cur = Ev{}; }
+        if (inC) { if (al > cur.pk) { cur.pk = al; cur.s = s; cur.kmh = kmh; } if (al < 0.6) { inC = false; corners.push_back(cur); } }
+        if (!inB && lon < -0.8) { inB = true; curB = Ev{}; curB.kmhIn = kmh; }
+        if (inB) { if (-lon > curB.pk) { curB.pk = -lon; curB.s = s; curB.kmh = kmh; } if (lon > -0.4) { inB = false; brakes.push_back(curB); } }
+        if (c.tel.throttle > 0.95 && c.gear >= 1 && c.gear <= 6 && lon > accelByGear[c.gear]) { accelByGear[c.gear] = lon; kmhByGear[c.gear] = kmh; }
+        const double win[3][2] = {{3240, 3450}, {3450, 3700}, {4550, 4900}};
+        for (int i = 0; i < 4; i++) {
+            if (i < 3 && (s < win[i][0] || s > win[i][1])) continue;
+            if (vert < vMin[i]) { vMin[i] = vert; vS[i][0] = s; }
+            if (vert > vMax[i]) { vMax[i] = vert; vS[i][1] = s; }
+        }
+        const CarParams& p = c.Params();
+        double roll = std::atan(((c.w[FR].travel + c.w[RR].travel) - (c.w[FL].travel + c.w[RL].travel)) * 0.5 / (0.5 * (p.front.track + p.rear.track))) / kDeg;
+        double pitch = std::atan(((c.w[FL].travel + c.w[FR].travel) - (c.w[RL].travel + c.w[RR].travel)) * 0.5 / p.wheelbase) / kDeg;
+        if (std::fabs(roll) > rollMax) { rollMax = std::fabs(roll); rollAtG = al; }
+        pitchDive = std::max(pitchDive, pitch); pitchSquat = std::min(pitchSquat, pitch);
+    }
+    void Print() const {
+        printf("[lap G] lateral, per corner (s m @ km/h: peak g):");
+        for (size_t i = 0; i < corners.size(); i++) printf("%s %.0f@%.0f:%.2f", i ? "," : "", corners[i].s, corners[i].kmh, corners[i].pk);
+        printf("\n");
+        double slow = 0, mid = 0, fast = 0; int ns = 0, nm = 0, nf = 0;
+        for (auto& e : corners) { if (e.kmh < 120) { slow += e.pk; ns++; } else if (e.kmh < 180) { mid += e.pk; nm++; } else { fast += e.pk; nf++; } }
+        double pkS = 0, pkM = 0, pkF = 0;
+        for (auto& e : corners) (e.kmh < 120 ? pkS : e.kmh < 180 ? pkM : pkF) = std::max(e.kmh < 120 ? pkS : e.kmh < 180 ? pkM : pkF, e.pk);
+        printf("[lap G] lateral: slow (<120 km/h) avg %.2f / max %.2f g (%d), medium avg %.2f / max %.2f g (%d), fast (>180) avg %.2f / max %.2f g (%d)\n",
+               ns ? slow / ns : 0, pkS, ns, nm ? mid / nm : 0, pkM, nm, nf ? fast / nf : 0, pkF, nf);
+        printf("[lap G] braking, per zone (entry km/h -> peak g @ km/h):");
+        for (size_t i = 0; i < brakes.size(); i++) if (brakes[i].kmhIn > 60) printf("%s %.0f->%.2f@%.0f", i ? "," : "", brakes[i].kmhIn, brakes[i].pk, brakes[i].kmh);
+        printf("\n[lap G] accel by gear (peak g @ km/h):");
+        for (int g = 1; g <= 6; g++) printf(" %d:%.2f@%.0f", g, accelByGear[g], kmhByGear[g]);
+        const char* nm2[4] = {"Skyline", "Dipper", "Conrod hump", "whole lap"};
+        printf("\n[lap G] vertical (1 = at rest):");
+        for (int i = 0; i < 4; i++) printf(" %s %.2f (s %.0f) .. %.2f (s %.0f)%s", nm2[i], vMin[i], vS[i][0], vMax[i], vS[i][1], i < 3 ? ";" : "");
+        printf("\n[lap G] body (suspension): max roll %.2f deg (at %.2f g), dive %.2f deg, squat %.2f deg\n", rollMax, rollAtG, pitchDive, -pitchSquat);
+    }
+};
+
 // Headless autopilot laps of a real track (same Autopilot and recovery rules as APEXSIM -autodrive, no
 // window, runs ~20x real time): lap times, wall hits, resets, physics cost per tick.
 static void TestLap(const std::string& trackName, int laps) {
@@ -551,6 +612,7 @@ static void TestLap(const std::string& trackName, int laps) {
     LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
     double lp8 = 0, lp400 = 0, prevTq = 0, rq[2] = {}, rn[2] = {}, hfE = 0, allE = 0;
     std::vector<double> vAct(tr.pts.size(), 0), vTgt(tr.pts.size(), 0), eLat(tr.pts.size(), 0); // last lap trace (-trace lapv)
+    static GStats gs; gs = GStats{};
     while (done < laps && t < 200.0 * laps) {
         CarInput in = ap.Drive(c, CarInput{});
         QueryPerformanceCounter(&a); c.Step(in, DT); QueryPerformanceCounter(&b);
@@ -568,6 +630,7 @@ static void TestLap(const std::string& trackName, int laps) {
             prevTq = tq;
         }
         if (g.seg >= 0) { vAct[g.seg] = c.tel.speed; vTgt[g.seg] = ap.target; eLat[g.seg] = ap.lineErr; }
+        if (done == laps - 1) gs.Tick(c, g.s, DT);
         static int hitsSeen = 0;
         if (c.tel.wallHits != hitsSeen) {
             hitsSeen = c.tel.wallHits;
@@ -599,6 +662,7 @@ static void TestLap(const std::string& trackName, int laps) {
     }
     printf("[lap %s] best flying lap %d:%06.3f (real GT3 2:01-2:05), predicted %.2f s at the autopilot margin, %.2f s at full grip, air %.2f kg/m3, wall hits %d, resets %d, physics %.3f ms/tick\n",
            trackName.c_str(), (int)(best / 60), best - 60 * (int)(best / 60), ap.predictedLap, ap.predictedFullLap, c.AirDensity(), c.tel.wallHits, resets, cost / (t / DT) * 1000);
+    gs.Print();
     if (gTrace == "lap") ap.DumpProfile("lap_profile.csv");
     if (gTrace == "lapv") { FILE* q = fopen("lap_trace.csv", "w"); if (q) { for (size_t i = 0; i < vAct.size(); i++) fprintf(q, "%.1f,%.2f,%.2f,%.3f\n", tr.pts[i].s, vAct[i], vTgt[i], eLat[i]); fclose(q); } ap.DumpProfile("lap_profile.csv"); }
     if (rn[0] > 0 && rn[1] > 0) {
