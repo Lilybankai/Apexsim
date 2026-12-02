@@ -441,6 +441,73 @@ static void AmbientChecks() {
     }
 }
 
+// Wind voice alone (Audio::OfflineWindOnly): no narrow peak, no "hollow" mid band, no hiss, no level wander.
+// Welch PSD (4096-pt Hann, 50% overlap, ~5 s = ~115 averages), mono (L+R)/2. Peak = the largest excess of a
+// 1/12-octave smoothed spectrum over its 1/3-octave envelope, 60 Hz - 5 kHz (a resonance or a flat band
+// with a cliff edge shows up here; a smooth roll-off stays < 1 dB). Mid band = power 500-1500 Hz vs 100-400
+// Hz (the old white-noise band with a 3-pole edge at up to 1.3 kHz measured about +5 dB: hollow).
+// Stationary surrogate: the same power spectrum with random phases (per channel), i.e. ideal steady noise of
+// the same colour. Any noise has some envelope fluctuation (more the narrower/lower its band); the wind must
+// not fluctuate more than its own surrogate (no gusts, no AM, no periodic whoop).
+static std::vector<float> Surrogate(const std::vector<float>& pcm, size_t f0, int n, uint32_t seed) {
+    std::vector<float> out(2 * (size_t)n);
+    for (int c = 0; c < 2; c++) {
+        std::vector<std::complex<double>> a(n);
+        for (int i = 0; i < n; i++) a[i] = pcm[2 * (f0 + i) + c];
+        FFT(a);
+        for (int k = 1; k < n / 2; k++) {
+            seed = seed * 1664525u + 1013904223u;
+            const double ph = 2 * kPi * (seed >> 8) / 16777216.0, m = std::abs(a[k]);
+            a[k] = std::polar(m, ph); a[n - k] = std::conj(a[k]);
+        }
+        for (auto& v : a) v = std::conj(v);
+        FFT(a);
+        for (int i = 0; i < n; i++) out[2 * (size_t)i + c] = (float)(a[i].real() / n);
+    }
+    return out;
+}
+static double AWeightDb(double f) {   // IEC 61672 A-weighting
+    const double f2 = f * f, ra = 12194.0 * 12194.0 * f2 * f2 /
+        ((f2 + 20.6 * 20.6) * std::sqrt((f2 + 107.7 * 107.7) * (f2 + 737.9 * 737.9)) * (f2 + 12194.0 * 12194.0));
+    return 20 * std::log10(ra + 1e-30) + 2.0;
+}
+static void WindChecks() {
+    printf("\n== Wind (synth wind voice only) ==\n");
+    int fails = 0;
+    for (double kmh : {150.0, 220.0, 280.0}) {
+        Bus b; b.Init(0, 0, 1); Audio::OfflineWindOnly(b.s, true);
+        AudioFrame f = BaseFrame(); f.speed = (float)(kmh / 3.6);
+        for (int i = 0; i < 4; i++) f.wheelSpeed[i] = f.speed;
+        const int NS = 1 << 18;   // 5.46 s
+        size_t f0 = Hold(b, f, 7.0) + 48000, f1 = f0 + NS;
+        const int N = 4096; Spec w; w.p.assign(N / 2, 0.0); int nAvg = 0;
+        for (size_t t = f0; t + N <= f1; t += N / 2) { Spec s = Spectrum(b.pcm, t, N); w.df = s.df; for (int k = 0; k < N / 2; k++) w.p[k] += s.p[k]; nAvg++; }
+        auto band = [&](double fc, double halfOct) { double lo = fc * std::pow(2.0, -halfOct), hi = fc * std::pow(2.0, halfOct), s = 0; int n = 0;
+            for (size_t k = (size_t)std::ceil(lo / w.df); k < w.p.size() && k * w.df <= hi; k++) { s += w.p[k]; n++; }
+            return n ? 10 * std::log10(s / n + 1e-30) : -300.0; };
+        double peak = -99, peakHz = 0;
+        for (double fc = 60; fc <= 5000; fc *= std::pow(2.0, 1.0 / 24)) {
+            double ex = band(fc, 1.0 / 24) - band(fc, 1.0 / 6);
+            if (ex > peak) { peak = ex; peakHz = fc; }
+        }
+        const double mid = 10 * std::log10((BandPow(w, 500, 1500) + 1e-30) / (BandPow(w, 100, 400) + 1e-30));
+        const double hiss = 10 * std::log10((BandPow(w, 3000, 20000) + 1e-30) / (BandPow(w, 20, 20000) + 1e-30));
+        ModResult m = EnvMod(b.pcm, f0, f1);
+        std::vector<float> sur = Surrogate(b.pcm, f0, NS, 0xC0FFEEu + (uint32_t)kmh);
+        ModResult ms = EnvMod(sur, 0, NS);
+        const double rms = Db(Rms(b.pcm, f0, f1));
+        double pa = 0, pt = 0; for (size_t k = 1; k < w.p.size(); k++) { pt += w.p[k]; pa += w.p[k] * std::pow(10.0, AWeightDb(k * w.df) / 10); }
+        const double dbA = rms + 10 * std::log10(pa / (pt + 1e-30));
+        const bool ok = peak < 4 && mid < -6 && hiss < -30 && m.depth < ms.depth * 1.2 + 0.01 && m.conc < 0.35;
+        fails += !ok;
+        printf("  %3.0f km/h: RMS %6.1f dBFS (A-weighted %6.1f), spectral peak %+.1f dB at %4.0f Hz over the 1/3-oct envelope (< 4), 0.5-1.5 kHz vs 0.1-0.4 kHz %+.1f dB (< -6), "
+               ">3 kHz share %.0f dB (< -30), envelope modulation %.3f vs stationary surrogate %.3f (< x1.2), strongest %.1f Hz, concentration %.2f (< 0.35) -> %s\n",
+               kmh, rms, dbA, peak, peakHz, mid, hiss, m.depth, ms.depth, m.rate, m.conc, ok ? "PASS" : "FAIL");
+        b.Done();
+    }
+    printf("  wind checks: %s\n", fails ? "FAIL" : "PASS");
+}
+
 static void Robustness() {
     printf("\n== Robustness ==\n");
     Bus b; b.Init(1, 1, 1);
@@ -1043,6 +1110,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-device")) return DeviceTest();
         if (!strcmp(argv[i], "-noise")) { NoiseChecks(); RealSetChecks(); return 0; }
+        if (!strcmp(argv[i], "-wind")) { WindChecks(); return 0; }
         if (!strcmp(argv[i], "-granular")) { GranularChecks(true); return 0; }   // + writes the preview WAVs
         if (!strcmp(argv[i], "-wav") && i + 1 < argc) wav = argv[++i];
     }
@@ -1087,6 +1155,7 @@ int main(int argc, char** argv) {
     S.eng.Done();
     TyreChecks();
     AmbientChecks();
+    WindChecks();
     Robustness();
     SampleChecks();
     NoiseChecks();

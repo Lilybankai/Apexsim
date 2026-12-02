@@ -16,7 +16,7 @@ struct CbFrame {
     F4 cascadeInfo[4];
     F4 shadowParams;
     M4 cockpitVP; F4 cockpitInfo;
-    M4 mirrorVP[3]; F4 mirrorInfo;
+    M4 mirrorVP[4]; F4 mirrorInfo;
     F4 groundAlbedo, wind, grade, wb, eyeMain;
 };
 static const int kMaxViews = 8;
@@ -108,7 +108,7 @@ Quality Quality::Preset(int p) {
         case 0: // Low: GTX 1660 class at 1080p
             q.msaa = 2; q.shadowRes = 1024; q.cascades = 2; q.shadowDist = 110; q.pcfTaps = 4; q.pcss = false;
             q.cockpitShadowRes = 1024; q.mirrorW = 320; q.mirrorH = 112; q.mirrorEvery = 2; q.mirrorDist = 180;
-            q.vegDensity = 0.45f; q.vegDist = 900; q.grassDist = 0; q.aniso = 4; q.bloom = true; q.cloudShadows = false;
+            q.vegDensity = 0.45f; q.vegDist = 900; q.grassDist = 0; q.aniso = 4; q.bloom = true; q.cloudShadows = false; q.cheapRoad = true; q.interiorMirror = false;
             q.vegLod0 = 18; q.vegLod1 = 60; q.vegImp = 120; break;
         case 1: // Medium
             q.msaa = 4; q.shadowRes = 2048; q.cascades = 3; q.shadowDist = 160; q.pcfTaps = 8; q.pcss = false;
@@ -385,6 +385,11 @@ bool Renderer::CreateTargets() {
         dev_->CreateTexture2D(&bd, nullptr, &bloomTex_[i]); dev_->CreateRenderTargetView(bloomTex_[i], nullptr, &bloomRtv_[i]);
         dev_->CreateShaderResourceView(bloomTex_[i], nullptr, &bloomSrv_[i]);
     }
+    {   // eye adaptation read-back ring (smallest bloom level, a few KB)
+        D3D11_TEXTURE2D_DESC sd{}; sd.Width = bloomW_[kBloom - 1]; sd.Height = bloomH_[kBloom - 1]; sd.MipLevels = 1; sd.ArraySize = 1;
+        sd.Format = DXGI_FORMAT_R11G11B10_FLOAT; sd.SampleDesc.Count = 1; sd.Usage = D3D11_USAGE_STAGING; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        for (int i = 0; i < kEye; i++) { dev_->CreateTexture2D(&sd, nullptr, &eyeStage_[i]); eyeBusy_[i] = false; }
+    }
     return true;
 }
 
@@ -392,6 +397,7 @@ void Renderer::ReleaseTargets() {
     SAFE_RELEASE(bbRtv_); SAFE_RELEASE(bbRtvSrgb_); SAFE_RELEASE(offTex_); SAFE_RELEASE(hdrMsRtv_); SAFE_RELEASE(hdrMs_);
     SAFE_RELEASE(hdrSrv_); SAFE_RELEASE(hdr_); SAFE_RELEASE(dsv_); SAFE_RELEASE(depth_);
     for (int i = 0; i < kBloom; i++) { SAFE_RELEASE(bloomTex_[i]); SAFE_RELEASE(bloomRtv_[i]); SAFE_RELEASE(bloomSrv_[i]); }
+    for (int i = 0; i < kEye; i++) { SAFE_RELEASE(eyeStage_[i]); eyeBusy_[i] = false; }
 }
 
 bool Renderer::CreateShadowTargets() {
@@ -417,7 +423,7 @@ void Renderer::ReleaseShadowTargets() {
 }
 bool Renderer::CreateMirrorTargets() {
     mirW_ = q_.mirrorW; mirH_ = q_.mirrorH;
-    D3D11_TEXTURE2D_DESC td{}; td.Width = mirW_ * 3; td.Height = mirH_; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+    D3D11_TEXTURE2D_DESC td{}; td.Width = mirW_ * kMirrorSlots; td.Height = mirH_; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_R11G11B10_FLOAT;
     td.SampleDesc.Count = 1; td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     if (FAILED(dev_->CreateTexture2D(&td, nullptr, &mirTex_))) { err_ = "mirror target"; return false; }
     dev_->CreateRenderTargetView(mirTex_, nullptr, &mirRtv_); dev_->CreateShaderResourceView(mirTex_, nullptr, &mirSrv_);
@@ -748,18 +754,23 @@ void Renderer::SetupCockpitShadow(Pass& p) {
     p.lodEye = fp_.views[0].eye;
 }
 
-void Renderer::SetupMirrors(Pass& p) {
+// Every frame: the projection of every enabled slot (the glass samples its slot through it, so it must match the
+// current car position even when the slot is not redrawn). Views are added only for the slots drawn this frame:
+// drawMain = camera + door mirrors (every mirrorEvery frames), drawInterior = the interior mirror (every 2nd frame).
+void Renderer::SetupMirrors(Pass& p, bool drawMain, bool drawInterior) {
     p.kind = PASS_MIRROR;
     V3 eye = fp_.views[0].eye;
-    for (int k = 0; k < 3; k++) {
+    p.interiorView = -1;
+    for (int k = 0; k < kMirrorSlots; k++) {
         mirrorOn_[k] = false;
         const MirrorDef& m = fp_.mirrors[k];
-        if (!m.enabled) continue;
+        if (!m.enabled || (k == 3 && !q_.interiorMirror)) continue;
         if (m.camera) {
             V3 f = Norm(m.fwd), u = Norm(m.up - f * Dot(m.up, f)), r = Cross(u, f);
             double nearP = 0.05, ty = std::tan(m.vfovDeg * kDeg * 0.5) * nearP, tx = ty * mirW_ / (double)mirH_;
             M4 vp = BasisView(m.pos, r, u, f) * ProjOffCenterRevInf(-tx, tx, -ty, ty, nearP);
             mirrorVP_[k] = vp; mirrorOn_[k] = true;
+            if (!drawMain) continue;
             ViewGpu g{}; g.viewProj = vp; g.invViewProj = Inverse(vp); g.eye = ToF4(m.pos); g.right = ToF4(r); g.up = ToF4(u); g.info = {0, 1, (float)k, 0};
             p.views.push_back(g);
             p.fr.push_back(MakeFrustum(vp, false, m.pos, q_.mirrorDist));
@@ -783,9 +794,12 @@ void Renderer::SetupMirrors(Pass& p) {
         double nearP = d * 0.995, k2 = nearP / d;
         M4 vp = BasisView(e2, r, u, f) * ProjOffCenterRevInf(l * k2, rr * k2, b * k2, t * k2, nearP);
         mirrorVP_[k] = vp; mirrorOn_[k] = true;
+        if (k == 3 ? !drawInterior : !drawMain) continue;
         ViewGpu g{}; g.viewProj = vp; g.invViewProj = Inverse(vp); g.eye = ToF4(e2); g.right = ToF4(r); g.up = ToF4(u); g.info = {0, 1, (float)k, 0};
+        if (k == 3) p.interiorView = (int)p.views.size();
         p.views.push_back(g);
-        p.fr.push_back(MakeFrustum(vp, false, e2, q_.mirrorDist));
+        // the interior mirror sees the world through the rear window only: a shorter draw distance
+        p.fr.push_back(MakeFrustum(vp, false, e2, k == 3 ? q_.mirrorDist * 0.6f : q_.mirrorDist));
         p.vps.push_back({(float)(k * mirW_), 0, (float)mirW_, (float)mirH_, 0, 1});
     }
     p.lodEye = eye;
@@ -802,16 +816,23 @@ void Renderer::RenderPass(Pass& p) {
     for (int i = 0; i < (int)items_.size(); i++) {
         const Item& it = items_[i];
         const uint32_t fl = it.flags;
+        uint32_t allow = ~0u;   // views this item may be drawn into
         switch (p.kind) {
             case PASS_MAIN: if (fl & DF_NO_MAIN) continue; break;
-            case PASS_MIRROR: if ((fl & DF_NO_MIRROR) || it.mat.id == MAT_GRASSBLADE) continue; break;
+            case PASS_MIRROR:
+                if (it.mat.id == MAT_GRASSBLADE || it.mat.id == MAT_MIRROR) continue;
+                // cabin parts are kept out of the door mirrors / camera, but the interior mirror looks back through the cabin
+                if (fl & DF_NO_MIRROR) { if (!(fl & DF_INTERIOR) || p.interiorView < 0) continue; allow = 1u << p.interiorView; }
+                // instanced vegetation stays out of the interior mirror (it only sees out through the small rear window)
+                if (it.inst >= 0 && p.interiorView >= 0) allow &= ~(1u << p.interiorView);
+                break;
             case PASS_CSM: if (fl & (DF_NO_CAST | DF_CABIN | DF_BLEND)) continue; if (it.mat.id == MAT_GRASSBLADE) continue; break;
             case PASS_COCKPIT: if (!(fl & DF_CABIN) || (fl & (DF_NO_CAST | DF_BLEND))) continue; break;
         }
         const GMesh& g = meshes_[it.mesh];
         auto test = [&](const Aabb& bx, int chunk) {
             uint32_t mask = 0; float dmin = 1e30f;
-            for (int v = 0; v < nv; v++) { float d; if (Visible(p.fr[v], bx, &d)) { mask |= 1u << v; dmin = std::min(dmin, d); } }
+            for (int v = 0; v < nv; v++) { float d; if (((allow >> v) & 1u) && Visible(p.fr[v], bx, &d)) { mask |= 1u << v; dmin = std::min(dmin, d); } }
             if (mask) recs_.push_back({i, chunk, mask, dmin});
         };
         if (it.inst >= 0) { test(it.ibox, -1); continue; }
@@ -1001,20 +1022,22 @@ void Renderer::End() {
     SetupCascades(csm);
     SetupCockpitShadow(cp);
     const bool doMirrors = q_.mirrorW > 0 && (frame_ % std::max(1, q_.mirrorEvery)) == 0;
-    if (doMirrors) SetupMirrors(mir);
+    const bool doInterior = q_.mirrorW > 0 && (frame_ & 1);   // the interior mirror view (cabin geometry) at half rate
+    if (q_.mirrorW > 0) SetupMirrors(mir, doMirrors, doInterior);
 
     CbFrame f{};
     f.sunDir = ToF4(sd, E0);
     f.sunColor = ToF4(sunColor_, 0);
     f.fog = {(float)(1.2e-5 * fp_.haze), (float)debugView_, 1400.0f, (float)fp_.time};
-    f.misc = {(float)fp_.exposure, resScale_, (float)fp_.cloudCover, q_.cloudShadows ? 1.f : 0.f};
+    EyeAdaptation();
+    f.misc = {(float)(fp_.exposure * eyeAdapt_), resScale_, (float)fp_.cloudCover, q_.cloudShadows ? 1.f : 0.f};
     for (int c = 0; c < 4; c++) { f.shadowVP[c] = csmVP_[std::min(c, csmCount_ - 1)]; f.cascadeInfo[c] = {csmTexel_[c], csmRange_[c], 0, 0}; }
     f.shadowParams = {(float)csmCount_, (float)q_.pcfTaps, q_.pcss ? 1.f : 0.f, (float)csmRes_};
     f.cockpitVP = cockpitVP_; f.cockpitInfo = {1, cpTexel_, cpRange_, (float)cpRes_};
-    for (int k = 0; k < 3; k++) f.mirrorVP[k] = mirrorVP_[k];
-    f.mirrorInfo = {mirrorOn_[0] ? mirrorConvex_[0] : 0.f, mirrorOn_[1] ? mirrorConvex_[1] : 0.f, mirrorOn_[2] ? mirrorConvex_[2] : 0.f, 0};   // convex scale per slot
+    for (int k = 0; k < kMirrorSlots; k++) f.mirrorVP[k] = mirrorVP_[k];
+    f.mirrorInfo = {mirrorOn_[0] ? mirrorConvex_[0] : 0.f, mirrorOn_[1] ? mirrorConvex_[1] : 0.f, mirrorOn_[2] ? mirrorConvex_[2] : 0.f, mirrorOn_[3] ? mirrorConvex_[3] : 0.f};   // convex scale per slot (0 = off)
     f.groundAlbedo = {0.10f, 0.105f, 0.075f, (float)fp_.altitude};
-    f.wind = {0.8f, 0.6f, 1.0f, 0};
+    f.wind = {0.8f, 0.6f, 1.0f, q_.cheapRoad ? 1.f : 0.f};   // w: Low-preset road material path
     float wb = fp_.wbTempShift;
     f.grade = {1.0f, 1.0f, 0.18f, q_.bloom ? 0.045f : 0.0f};
     f.wb = {1.0f + 0.06f * wb, 1.0f, 1.0f - 0.08f * wb, 0};
@@ -1076,8 +1099,7 @@ void Renderer::End() {
     };
 
     // ---- mirrors ----
-    if (doMirrors && !mir.views.empty()) {
-        ctx_->ClearRenderTargetView(mirRtv_, clear);
+    if (!mir.views.empty()) {   // no colour clear: geometry + sky cover each drawn slot; slots not drawn keep their image
         ctx_->ClearDepthStencilView(mirDsv_, D3D11_CLEAR_DEPTH, 0.0f, 0);
         ctx_->OMSetRenderTargets(1, &mirRtv_, mirDsv_);
         RenderPass(mir);
@@ -1171,6 +1193,10 @@ void Renderer::PostPass() {
             ctx_->Draw(3, 0);
             ctx_->PSSetShaderResources(0, 1, nulls);
         }
+        {   // eye adaptation: copy the smallest level (pure downsample, before the up passes add into the others)
+            const int s = frame_ % kEye;
+            if (eyeStage_[s] && !eyeBusy_[s]) { ctx_->CopyResource(eyeStage_[s], bloomTex_[kBloom - 1]); eyeBusy_[s] = true; }
+        }
         ctx_->OMSetBlendState(blendAdd_, bf, 0xffffffff);
         for (int i = kBloom - 1; i > 0; i--) {
             ctx_->OMSetRenderTargets(1, &bloomRtv_[i - 1], nullptr);
@@ -1229,7 +1255,52 @@ static float UF(uint32_t bits, int mbits) {
     if (e == 31) return 65504.0f;
     return (1.0f + (float)m / (1 << mbits)) * std::pow(2.0f, (float)e - 15.0f);
 }
-bool Renderer::SaveMirrorAtlas(const std::wstring& path, float stats[3][2]) {
+// Eye adaptation, lift only: when the view out of the car is dim (golden hour in the shade of the trees), the
+// eyes adapt and the exposure rises a little (up to +0.7 EV); a bright frame never goes below the time-of-day
+// exposure, so midday and sunlit golden-hour frames look as before. Metered from the smallest bloom level
+// (1/64 of the frame, already the HDR radiance), read back from a staging ring without stalling (the copy
+// is 2+ frames old).
+void Renderer::EyeAdaptation() {
+    const double t = fp_.time, dt = eyeT_ < 0 ? 0.0 : Clamp(t - eyeT_, 0.0, 0.25);
+    eyeT_ = t;
+    const float expo = (float)fp_.exposure * 0.56f;   // as the tonemap scales the scene
+    for (int k = 1; k <= kEye; k++) {
+        const int s = (frame_ + k) % kEye;            // oldest copy first
+        if (!eyeBusy_[s] || !eyeStage_[s]) continue;
+        D3D11_MAPPED_SUBRESOURCE ms;
+        if (ctx_->Map(eyeStage_[s], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &ms) != S_OK) continue;
+        const int w = bloomW_[kBloom - 1], h = bloomH_[kBloom - 1];
+        eyeLum_.clear();
+        for (int y = 0; y < h; y++) {
+            const uint32_t* row = (const uint32_t*)((const uint8_t*)ms.pData + (size_t)y * ms.RowPitch);
+            for (int x = 0; x < w; x++) {
+                const uint32_t v = row[x];
+                const float r = UF(v & 0x7FF, 6), g = UF((v >> 11) & 0x7FF, 6), b = UF((v >> 22) & 0x3FF, 5);
+                const float l = (0.2126f * r + 0.7152f * g + 0.0722f * b) * expo;
+                if (std::isfinite(l)) eyeLum_.push_back(std::max(l, 1e-4f));
+            }
+        }
+        ctx_->Unmap(eyeStage_[s], 0);
+        eyeBusy_[s] = false;
+        // the view out of the car: the 60th-95th percentile band. The cabin fills the dark half of every frame
+        // at every time of day (it metered the same at midday and in the golden-hour shade); the top 5 % is
+        // sun and sky.
+        const size_t n = eyeLum_.size();
+        if (n >= 16) {
+            std::sort(eyeLum_.begin(), eyeLum_.end());
+            double sum = 0; size_t a = n * 60 / 100, e = n * 95 / 100;
+            for (size_t i = a; i < e; i++) sum += std::log2((double)eyeLum_[i]);
+            eyeKey_ = (float)std::exp2(sum / (double)(e - a));
+        }
+    }
+    // target: +0.5 EV per EV the frame is below the reference key, capped at +0.7 EV; ~1 s to adapt
+    const float kRef = 0.045f;   // the dimmest midday frames on the lap (0.045-0.07); golden-hour shade ~0.022
+    const float want = eyeKey_ > 0 ? Clamp(std::sqrt(kRef / eyeKey_), 1.0f, 1.62f) : 1.0f;
+    if (!q_.bloom) eyeAdapt_ = 1;
+    else eyeAdapt_ += (want - eyeAdapt_) * (float)(1 - std::exp(-dt / 1.0));
+}
+
+bool Renderer::SaveMirrorAtlas(const std::wstring& path, float stats[4][2]) {
     if (!mirTex_) return false;
     D3D11_TEXTURE2D_DESC td; mirTex_->GetDesc(&td);
     td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ; td.MiscFlags = 0;
@@ -1239,7 +1310,7 @@ bool Renderer::SaveMirrorAtlas(const std::wstring& path, float stats[3][2]) {
     D3D11_MAPPED_SUBRESOURCE ms; bool ok = false;
     if (SUCCEEDED(ctx_->Map(st, 0, D3D11_MAP_READ, 0, &ms))) {
         std::vector<uint8_t> buf((size_t)td.Width * td.Height * 4);
-        int cnt[3][2] = {}, tot[3][2] = {};
+        int cnt[kMirrorSlots][2] = {}, tot[kMirrorSlots][2] = {};
         const float k = (float)(fp_.exposure * 0.35);
         for (UINT y = 0; y < td.Height; y++) {
             const uint32_t* src = (const uint32_t*)((const uint8_t*)ms.pData + (size_t)y * ms.RowPitch);
@@ -1250,14 +1321,14 @@ bool Renderer::SaveMirrorAtlas(const std::wstring& path, float stats[3][2]) {
                 uint8_t* d = &buf[((size_t)y * td.Width + x) * 4];
                 for (int j = 0; j < 3; j++) d[2 - j] = (uint8_t)(255.0f * std::pow(c[j] / (1 + c[j]), 1 / 2.2f));
                 d[3] = 255;
-                int slot = std::min(2, (int)(x / std::max(1, mirW_))), half = y < td.Height / 2 ? 1 : 0;
+                int slot = std::min(kMirrorSlots - 1, (int)(x / std::max(1, mirW_))), half = y < td.Height / 2 ? 1 : 0;
                 float mx = std::max({r, g, b}), mn = std::min({r, g, b});
                 bool sky = b > r * 1.15f && b > g * 1.02f && mx > 0.05f;           // bluish and bright
                 bool ground = !sky && mx > 1e-4f && (mx - mn) / mx < 0.45f;           // greyish road / wall / terrain
                 tot[slot][half]++; if (ground) cnt[slot][half]++;
             }
         }
-        if (stats) for (int s = 0; s < 3; s++) for (int h = 0; h < 2; h++) stats[s][h] = tot[s][h] ? (float)cnt[s][h] / tot[s][h] : 0;
+        if (stats) for (int s = 0; s < kMirrorSlots; s++) for (int h = 0; h < 2; h++) stats[s][h] = tot[s][h] ? (float)cnt[s][h] / tot[s][h] : 0;
         ctx_->Unmap(st, 0);
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         IWICImagingFactory* f = nullptr;

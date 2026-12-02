@@ -67,13 +67,19 @@ Texture2D surfMap : register(t38);
 Texture2D surfRow : register(t39);
 static const float kLane = 3.6;            // longitudinal paving joints at u = k * kLane (surface_map.cpp)
 static const float kPaintInset = 0.32, kPaintHalf = 0.075; // SurfaceMap::kPaint*
+// Low preset (wind.w = 1): one scan sample (no anti-tiling, no close-range detail) plus the surface map, with the
+// procedural noise terms replaced by their means (about 10 fewer texture samples on the biggest pixel load).
+// The other presets take the full path (identical look).
 void MatAsphalt(inout Surface s, float3 wp, float3 uva, float4 vcol) {
     float u = uva.x, v = uva.y, hw = uva.z;
     float2 uv = float2(u, v) / 2.0;
-    TexS t = SampleSetAT(asphaltA, asphaltN, asphaltR, uv, wp.xz);
+    const bool cheap = wind.w > 0.5;
+    TexS t;
+    [branch] if (cheap) t = SampleSet(asphaltA, asphaltN, asphaltR, uv);
+    else t = SampleSetAT(asphaltA, asphaltN, asphaltR, uv, wp.xz);
     // close-range detail: the same scan at 4x frequency, faded out with distance (crisp aggregate near the car)
     float2 uvD = uv * 3.7 + 0.21;
-    float dFade = saturate(1.5 - length(wp - eyeMain.xyz) / 14.0);
+    float dFade = cheap ? 0 : saturate(1.5 - length(wp - eyeMain.xyz) / 14.0);
     if (dFade > 0.01) {
         TexS d = SampleSet(asphaltA, asphaltN, asphaltR, uvD);
         float dl = dot(d.albedo, 0.333) / max(dot(t.albedo, 0.333), 1e-3);
@@ -90,7 +96,14 @@ void MatAsphalt(inout Surface s, float3 wp, float3 uva, float4 vcol) {
         rub = saturate((m.r - 0.502) * 2); dust = saturate((0.502 - m.r) * 2);
         patchSd = (m.g * 255 - 128) / 64; brake = m.b; joint = m.a;
     }
-    float macro = noiseTex.Sample(sWrap, wp.xz / 140.0).r;
+    // procedural noise terms (Low: their means). HLSL ?: evaluates both sides, so these are real branches.
+    float macro = 0.5, rubN = 0.5, marb = 0.5, paintN = 0.5;
+    [branch] if (!cheap) {
+        macro = noiseTex.Sample(sWrap, wp.xz / 140.0).r;
+        rubN = noiseTex.Sample(sWrap, wp.xz / 9.0).b;
+        marb = noiseTex.Sample(sWrap, wp.xz / 1.3).b;
+        paintN = noiseTex.Sample(sWrap, float2(v / 3.0, u)).b;
+    }
     float3 alb = t.albedo * 1.0 * (0.85 + 0.3 * macro);
     // aggregate contrast (the scan was flattened when it was brightened)
     float l0 = dot(t.albedo, float3(0.33, 0.34, 0.33));
@@ -106,7 +119,8 @@ void MatAsphalt(inout Surface s, float3 wp, float3 uva, float4 vcol) {
     // repair patches (from the map): darker, smoother fresh asphalt with a sealed edge
     float inPatch = saturate(-patchSd / max(fwidth(patchSd), 1e-4) + 0.5);
     if (inPatch > 0.001) {
-        float tone = 0.78 + 0.12 * noiseTex.Sample(sWrap, wp.xz / 37.0).r;
+        float tone = 0.84;
+        [branch] if (!cheap) tone = 0.78 + 0.12 * noiseTex.Sample(sWrap, wp.xz / 37.0).r;
         alb = lerp(alb, alb * tone, inPatch);
         rough = lerp(rough, rough * 0.88, inPatch);
     }
@@ -119,27 +133,28 @@ void MatAsphalt(inout Surface s, float3 wp, float3 uva, float4 vcol) {
     alb = lerp(alb, float3(0.028, 0.028, 0.03), seal * 0.75);
     rough = lerp(rough, 0.55, seal);
     // sealed cracks (tar snakes): more of them on the old surface
-    float cr = noiseTex.Sample(sWrap, wp.xz / 19.0).a;
-    float crMask = saturate(noiseTex.Sample(sWrap, wp.xz / 230.0).g * 3 - 1.4 + 0.8 * (age - 0.5));
-    float crack = AAStep(0.955, cr) * step(abs(u), hw - 0.6) * crMask * (1 - inPatch);
-    alb = lerp(alb, float3(0.02, 0.02, 0.021), crack * 0.8);
-    rough = lerp(rough, 0.6, crack);
+    [branch] if (!cheap) {
+        float cr = noiseTex.Sample(sWrap, wp.xz / 19.0).a;
+        float crMask = saturate(noiseTex.Sample(sWrap, wp.xz / 230.0).g * 3 - 1.4 + 0.8 * (age - 0.5));
+        float crack = AAStep(0.955, cr) * step(abs(u), hw - 0.6) * crMask * (1 - inPatch);
+        alb = lerp(alb, float3(0.02, 0.02, 0.021), crack * 0.8);
+        rough = lerp(rough, 0.6, crack);
+    }
     // racing line rubber: darker, smoother (two tyre tracks); dust / marbles off line, lighter edges
-    rub *= 0.75 + 0.25 * noiseTex.Sample(sWrap, wp.xz / 9.0).b;
+    rub *= 0.75 + 0.25 * rubN;
     alb *= 1 - 0.38 * rub;
     rough = lerp(rough, rough * 0.78, rub);
-    float marb = noiseTex.Sample(sWrap, wp.xz / 1.3).b;
     alb = lerp(alb, alb * float3(1.25, 1.18, 1.08) * (0.92 + 0.16 * marb), dust * 0.6);
     rough = lerp(rough, min(1, rough * 1.08), dust);
     // braking zones: dark tyre marks streaked along the direction of travel
     if (brake > 0.02) {
-        float st = noiseTex.Sample(sWrap, float2(u * 0.9, v / 37.0)).g * 0.7 + noiseTex.Sample(sWrap, float2(u * 2.3 + 0.4, v / 11.0)).b * 0.3;
+        float st = 0.5;
+        [branch] if (!cheap) st = noiseTex.Sample(sWrap, float2(u * 0.9, v / 37.0)).g * 0.7 + noiseTex.Sample(sWrap, float2(u * 2.3 + 0.4, v / 11.0)).b * 0.3;
         float mark = brake * saturate((st - 0.42) * 3.5);
         alb *= 1 - 0.45 * mark;
         rough = lerp(rough, rough * 0.8, mark);
     }
     // white edge lines (worn paint)
-    float paintN = noiseTex.Sample(sWrap, float2(v / 3.0, u)).b;
     float edgeL = AABand(abs(u) - (hw - kPaintInset), kPaintHalf) * saturate(0.55 + paintN);
     // start / finish line + grid boxes
     float sl = AABand(v - 0.5, 0.35) * step(abs(u), hw - 0.2);

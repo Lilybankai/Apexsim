@@ -606,7 +606,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
             if (tlog && el - logT >= 1.0) {
                 logT = el;
                 const GpuTimes& gt = gR.Gpu();
-                fprintf(tlog, "gpu=%.2fms (sky %.2f shadow %.2f mirror %.2f main %.2f post %.2f) draws=%d res=%.2f ", gt.total, gt.sky, gt.shadows, gt.mirrors, gt.main, gt.post, gR.DrawCalls(), gR.ResScale());
+                fprintf(tlog, "gpu=%.2fms (sky %.2f shadow %.2f mirror %.2f main %.2f post %.2f) draws=%d res=%.2f eye=%.2f key=%.3f ", gt.total, gt.sky, gt.shadows, gt.mirrors, gt.main, gt.post, gR.DrawCalls(), gR.ResScale(), gR.EyeAdapt(), gR.EyeKey());
                 fprintf(tlog, "t=%5.1f fps=%5.0f phys=%4.0fHz %.3fms v=%5.1f gear=%d rpm=%5.0f lat=%5.2f long=%5.2f s=%6.0f lap=%.2f last=%.3f laps=%d steerNm=%.1f abs=%d tc=%.2f t=%.1f surf=%d%d%d%d alt=%.0f walls=%d/%.1f thr=%.2f brk=%.2f vt=%.0f err=%.1f resets=%d valid=%d cuts=%d\n",
                         el, ui.fps, st.loopHz, st.physMs, st.tel.speed * 3.6, st.tel.gear, st.tel.rpm, st.tel.latG, st.tel.longG,
                         st.trackS, st.lapTime, st.lastLap, st.laps, st.tel.steerTorqueNm, (int)st.tel.absActive, st.tel.tcCut,
@@ -623,10 +623,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
                 if (seqN == 12) gQuit = true;
             }
             if (mirrorCheck && !mirrorDone && el > 5.0) {   // -mirrorcheck: dump the mirror views + how much ground they show
-                mirrorDone = true; float ms[3][2] = {};
+                mirrorDone = true; float ms[4][2] = {};
                 gR.SaveMirrorAtlas(L"shots\\mirrors.png", ms);
-                Log("mirrorcheck: seat %.0f,%.0f,%.0f cm: ground fraction lower/upper half: camera %.2f/%.2f  left %.2f/%.2f  right %.2f/%.2f",
-                    d.seatX, d.seatY, d.seatZ, ms[0][0], ms[0][1], ms[1][0], ms[1][1], ms[2][0], ms[2][1]);
+                Log("mirrorcheck: seat %.0f,%.0f,%.0f cm: ground fraction lower/upper half: camera %.2f/%.2f  left %.2f/%.2f  right %.2f/%.2f  interior %.2f/%.2f",
+                    d.seatX, d.seatY, d.seatZ, ms[0][0], ms[0][1], ms[1][0], ms[1][1], ms[2][0], ms[2][1], ms[3][0], ms[3][1]);
             }
             if (quick) {   // -quick: a few early shots, then exit (fast iteration on visuals)
                 const double qt[] = {3.5, 7, 11, 15};

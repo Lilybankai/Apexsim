@@ -198,6 +198,10 @@ The recorder writes CSV in the same style as MyFFB's recorder, so every tuning s
 
 **Status (M6):** done. cgltf (v1.14) loader with a one-time bake into a gitignored cache (merged per part and material, baked AO / sky visibility, BC7/BC5 textures via texconv); the model is aligned from its four tyres onto the physics axles and ground (wheelbase 2.917 m, scale 1.000) and gives its own eye point (on the steering wheel centre line, the user's default seat offsets stay relative to it); generic steel-blue paint, decals / banners / plates / sponsor panels dropped and brand marks painted out of the kept atlases; live steering wheel, dash display, rear-view camera screen, shift LEDs, knob rings and door mirrors (auto-aim). The procedural cockpit is the fallback (`-nomodel` forces it). Details in README.md.
 
+**Status (M7):** done. NSW 5 m DEM elevation and cambers (1 m LiDAR drop-in), one shared road surface map for grip, micro-bumps, FFB, audio and the shader, and an optimised racing line (headless laps 2:14.5 -> 2:08.5). Details in README.md.
+
+**Status (Polish):** done. Non-resonant, quieter wind with an `audio_test` spectrum and modulation check; a golden-hour cabin lift plus lift-only eye adaptation (midday unchanged); a cheaper Low road material; a live interior mirror (4th mirror slot, half rate, Medium and above). Not done here: the FFB busy/retry live check needs the real wheel. Details in README.md.
+
 **Where I need you (about 3 touchpoints):** a quick drive and a few lines of feedback at **M1** and **M3**, and a final check at **M5**. Everything else runs without you.
 
 ## 9. Risks and mitigations

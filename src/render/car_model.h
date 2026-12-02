@@ -11,7 +11,8 @@
 //   Livery: the body uses the generic steel-blue paint; decals, banners, number plates and sponsor panels are
 //   dropped, and the texture atlases the kept parts use have their brand marks painted out at bake time.
 //   Live parts: steering wheel group about the real column axis, the dash display + rear-view camera screen,
-//   shift-light LEDs (dash bar, wheel rings), TC / ABS / MAP knob rings, the door mirror glass (auto-aimed).
+//   shift-light LEDs (dash bar, wheel rings), TC / ABS / MAP knob rings, the door mirror glass (auto-aimed) and the
+//   interior mirror (auto-aimed straight back; High / Ultra / Medium, dark glass on Low).
 #include "renderer.h"
 #include "../physics/car_params.h"
 #include "../sim/sim.h"
@@ -62,10 +63,10 @@ private:
     V3 dduC_, dduN_;
     double lift_ = 0;
     int dduBack_ = -1, stalk_ = -1;
-    // mirrors: 0 camera screen, 1 left, 2 right (car space)
-    MirrorDef mirrorLocal_[3];
-    V3 mirC_[3], mirN0_[3], mirRd_[3];
-    double trimYaw_[3] = {}, trimPitch_[3] = {};
+    // mirrors: 0 camera screen, 1 left, 2 right, 3 interior (car space)
+    MirrorDef mirrorLocal_[4];
+    V3 mirC_[4], mirN0_[4], mirRd_[4];
+    double trimYaw_[4] = {}, trimPitch_[4] = {};
     V3 eyeOff_;
     double camAspect_ = 1.68;
 };

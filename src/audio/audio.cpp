@@ -360,6 +360,7 @@ public:
         delete bank; bank = LoadBank(dir ? dir : "", fs); BindBank();
     }
     int Loaded() const { return bank ? bank->count : 0; }
+    void SetWindOnly(bool b) { windOnly = b; }
     AudioStats stats;
 private:
     void BindBank() {   // decorrelate the per-wheel / per-channel read positions
@@ -380,6 +381,7 @@ private:
     void Engine(float& L, float& R);
     void Tyres(float& L, float& R);
     void Ambient(float& L, float& R);
+    void WindVoice(float& l, float& r, float nl, float nr, float wi);
     float C(float tau) const { return 1 - std::exp(-dtB / tau); }     // control-rate one-pole coefficient
     float NG(float bw) const { return 1.7f * std::sqrt(0.5f * fs / std::fmax(bw, 1.f)); } // noise band -> ~unit RMS
     float Sin(float ph) const { float x = ph * kTab; int i = (int)x; float fr = x - (float)i; i &= kTab - 1; return tab[i] + (tab[i + 1] - tab[i]) * fr; }
@@ -431,9 +433,14 @@ private:
     } ty[4];
     // ---- ambient ----
     Param road, wind, kerbL, kerbR, kerbF, rough, grav, whine1, whine2, wf1, wf2, shaftF, absLvl, scrape;
-    SVF roadL, roadR, windL, windR, kerbLP, roughLP, gravRum, gravBP1, gravBP2, knL1, knL2, knR1, knR2;
+    SVF roadL, roadR, kerbLP, roughLP, gravRum, gravBP1, gravBP2, knL1, knL2, knR1, knR2;
     SVF absBP, impT1, impT2, impCr, scrBP, clk1, clk2;
-    OnePole roughAM, gust, scrAM, absGate, road1L, road1R, wind1L, wind1R, gravAM;
+    OnePole roughAM, scrAM, absGate, road1L, road1R, gravAM;
+    // wind: pink-ish noise -> one-pole high-pass -> two one-pole low-passes -> one-pole high-shelf cut.
+    // Only first-order sections: the spectrum falls monotonically, it cannot ring or whistle.
+    struct WindCh { float pk[3] = {}; OnePole hp, lp, lp2, sh; } wch[2];
+    float windShelf = 1;
+    bool windOnly = false;   // offline tests: the ambient bus carries the wind alone
     float ngRoad = 1, ngWind = 1, ngRough = 1, ngScr = 1, ngCr = 1, ngGrav = 1;
     float kph = 0, phW1 = 0, phW2 = 0, phShaft = 0, absPh = 0, absBz = 0, absHold = 0, wallHold = 0, phScr = 0, gravRate = 0;
     float crEnv = 0, crDec = 0, impAmp = 0, bumpPrev[4] = {}, roughS = 1;
@@ -553,7 +560,8 @@ AudioSynth::AudioSynth(int r) : rate(r) {
     knL1.Set(72, 4, fs); knL2.Set(230, 3, fs); knR1.Set(72, 4, fs); knR2.Set(230, 3, fs);
     absBP.Set(950, 5, fs); impT1.Set(48, 5, fs); impT2.Set(96, 4, fs); impCr.Set(1500, 0.8f, fs);
     scrBP.Set(900, 1.5f, fs); clk1.Set(140, 6, fs); clk2.Set(480, 8, fs);
-    roughAM.Set(10, fs); gust.Set(0.2f, fs); scrAM.Set(40, fs); absGate.Set(120, fs); gravAM.Set(25, fs);
+    for (auto& w : wch) { w.hp.Set(80, fs); w.lp.Set(500, fs); w.lp2.Set(1700, fs); w.sh.Set(800, fs); }
+    roughAM.Set(10, fs); scrAM.Set(40, fs); absGate.Set(120, fs); gravAM.Set(25, fs);
     ngRough = NG(170 * 1.1f); ngScr = NG(900 / 1.5f * 1.57f); ngCr = NG(1500 / 0.8f * 1.57f); ngGrav = NG(900 / 1.2f * 1.57f);
 }
 
@@ -765,11 +773,19 @@ void AudioSynth::Control(const AudioFrame& f) {
     rough.Go(0.16f * onRough * inv * SStep(0.5f, 25, spd) * pf, C(0.05f));
     grav.Go(0.14f * onGrav * inv * SStep(0.5f, 20, spd) * pf, C(0.05f));
     gravRate = (40 + 8 * spd) * onGrav * inv * pf;
-    // wind ~ v^2.6 with the filter opening as speed rises
-    wind.Go(0.10f * std::pow(Clampf(spd / 80, 0, 1.3f), 2.6f) * pf, C(0.05f));
-    // wind: 3-pole low-pass opening smoothly with speed, capped at 1.3 kHz
-    float fw = std::fmin(250 + 9 * spd, 1300.f); windL.Set(fw, 0.6f, fs); windR.Set(fw * 1.1f, 0.6f, fs); wind1L.Set(fw * 1.3f, fs); wind1R.Set(fw * 1.4f, fs); ngWind = NG(fw * 0.9f);
-    roadInc = fr / kRefRoad; windInc = fw / kRefWind;   // recorded overrides follow the synth filter
+    // wind ~ v^2.6, kept under the engine (about -7 dB(A) vs the old voice at 280 km/h). A closed GT3 cabin
+    // hears a broad, low roar: pink-ish noise with a gentle low-pass that opens only slightly with speed
+    // (470 Hz at 150 km/h, 610 Hz at 280), a fixed 1.7 kHz pole (no hiss) and a high shelf above ~800 Hz
+    // that deepens with speed (-2.5 .. -6 dB), so the 0.5-1.5 kHz band never stands out as a "hollow",
+    // pipe-like band. The old voice (white noise, 3-pole low-pass up to 1.3 kHz) was a flat band with a cliff
+    // edge: that plateau read as hollow/whistly. No gust AM either: any slow level wander reads as a whoop.
+    // audio_test -wind checks the spectrum (no peak, mid band, hiss) and the envelope against steady noise.
+    wind.Go(0.150f * std::pow(Clampf(spd / 80, 0, 1.3f), 2.6f) * pf, C(0.05f));
+    const float fw = 300 + 4.0f * spd;
+    windShelf = 0.75f - 0.25f * SStep(25, 80, spd);
+    for (auto& w : wch) w.lp.Set(fw, fs);
+    ngWind = 0.55f;   // level scale of the pink chain
+    roadInc = fr / kRefRoad; windInc = std::fmin(250 + 9 * spd, 1300.f) / kRefWind;   // recorded overrides
     // transmission whine (straight-cut): final-drive pinion (13 teeth on the propshaft) + gear-pair mesh
     const float prop = std::fabs(Fin(f.propRpm, -30000, 30000)) / 60;
     const float tqN = std::fabs(tq) / maxTq * (tq < 0 ? 1.4f : 1.f);
@@ -964,11 +980,34 @@ void AudioSynth::Tyres(float& L, float& R) {
     }
 }
 
+// Wind (synth): per channel, pink-ish noise (P. Kellet's economy filter, -3 dB/oct from ~30 Hz) -> one-pole
+// high-pass 80 Hz (leaves the sub band to the road) -> one-pole low-pass (speed) -> one-pole 1.7 kHz ->
+// high shelf (one-pole split at 800 Hz, upper part scaled by windShelf). L uses the right noise source and
+// vice versa, so the wind is independent of the road roar in each channel.
+void AudioSynth::WindVoice(float& l, float& r, float nl, float nr, float wi) {
+    const float n[2] = {nr, nl}; float y[2];
+    for (int c = 0; c < 2; c++) {
+        WindCh& w = wch[c]; const float x = n[c];
+        w.pk[0] = 0.99765f * w.pk[0] + x * 0.0990460f;
+        w.pk[1] = 0.96300f * w.pk[1] + x * 0.2965164f;
+        w.pk[2] = 0.57000f * w.pk[2] + x * 1.0526913f;
+        float p = w.pk[0] + w.pk[1] + w.pk[2] + x * 0.1848f;
+        p -= w.hp.Tick(p);
+        p = w.lp2.Tick(w.lp.Tick(p));
+        const float lo = w.sh.Tick(p);
+        y[c] = (lo + windShelf * (p - lo)) * ngWind * wi;
+    }
+    l += y[0]; r += y[1];
+}
+
 void AudioSynth::Ambient(float& L, float& R) {
     const float nl = nL.N(), nr = nR.N();
-    // gusts: subtle and slow. A closed GT3 cabin barely buffets; +-40% at 0.5 Hz read as a repeating "whoop".
-    const float ro = road.Next(), wi = wind.Next() * Clampf(1 + 15 * gust.Tick(nl), 0.92f, 1.08f);
+    // no gusts: a closed GT3 cabin barely buffets, and any slow level wander read as a repeating "whoop"
+    const float ro = road.Next(), wi = wind.Next();
     float l = 0, r = 0;
+    if (windOnly) {   // offline tests: wind voice alone (synth path)
+        WindVoice(l, r, nl, nr, wi); L += l; R += r; return;
+    }
     // a mono recording is read twice, half a loop apart, so left and right stay decorrelated
     if (bank && bank->road.n) {
         const Loop& s = bank->road; s.Adv(roadPos, roadInc);
@@ -979,7 +1018,7 @@ void AudioSynth::Ambient(float& L, float& R) {
         const Loop& s = bank->wind; s.Adv(windPos, windInc);
         double p2 = s.stereo ? windPos : s.Off(windPos, 0.5);
         l += s.L(windPos) * s.gain * wi; r += s.R(p2) * s.gain * wi;
-    } else { l += wind1L.Tick(windL.Low(nr)) * ngWind * wi; r += wind1R.Tick(windR.Low(nl)) * ngWind * wi; }
+    } else if (wi > 1e-7f) WindVoice(l, r, nl, nr, wi);
     // kerb ridges
     const float kl = kerbL.Next(), kr = kerbR.Next(), kf = kerbF.Next();
     if (kl + kr > 1e-6f) {
@@ -1164,6 +1203,7 @@ void Audio::RenderOffline(AudioSynth* s, const AudioFrame& f, const AudioSetting
     if (s) s->Render(f, set, out, n); else std::memset(out, 0, sizeof(float) * 2 * (size_t)n);
 }
 void Audio::DestroyOffline(AudioSynth* s) { delete s; }
+void Audio::OfflineWindOnly(AudioSynth* s, bool on) { if (s) s->SetWindOnly(on); }
 AudioStats Audio::OfflineStats(AudioSynth* s, bool reset) {
     if (!s) return {};
     AudioStats r = s->stats; r.samplesLoaded = s->Loaded();

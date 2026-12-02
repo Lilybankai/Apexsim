@@ -25,10 +25,10 @@ cbuffer Frame : register(b0) {
     float4 shadowParams;  // x cascade count, y PCF taps, z PCSS on, w resolution
     row_major float4x4 cockpitVP;
     float4 cockpitInfo;   // x on, y texel size (m), z depth range (m), w resolution
-    row_major float4x4 mirrorVP[3];
-    float4 mirrorInfo;
+    row_major float4x4 mirrorVP[4];   // slots: 0 rear camera, 1 left door, 2 right door, 3 interior
+    float4 mirrorInfo;    // convex scale per slot (0 = slot off)
     float4 groundAlbedo;  // rgb average ground albedo, w camera altitude ASL (m)
-    float4 wind;          // xy direction, z strength
+    float4 wind;          // xy direction, z strength, w 1 = cheap road material (Low preset)
     float4 grade;         // x saturation, y contrast, z vignette, w bloom strength
     float4 wbal;          // rgb white balance
     float4 eyeMain;       // xyz main eye, w grass draw distance

@@ -89,6 +89,7 @@ public:
     static void RenderOffline(AudioSynth* s, const AudioFrame& f, const AudioSettings& set, float* out, int n);
     static void DestroyOffline(AudioSynth* s);
     static AudioStats OfflineStats(AudioSynth* s, bool reset);
+    static void OfflineWindOnly(AudioSynth* s, bool on);   // tests: the ambient bus renders only the synth wind
     ~Audio() { Shutdown(); }
 
     // internal (called from the device callback)

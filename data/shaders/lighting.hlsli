@@ -143,8 +143,12 @@ float3 Shade(Surface s, float3 wp, float3 V, float2 svpos, bool interior) {
     // ambient: sky + ground bounce irradiance (from the sky LUT), occluded
     // (the baked vertex AO already contains the cabin's own occlusion: the extra interior factor is mild)
     // interior adaptation: with a low sun the sky (and so all indirect light) is dim; the driver's eyes adapt
-    // to the cabin somewhat, so its indirect light is lifted (up to 1.8x, plus a warm fill floor below) (1x at midday)
-    float adapt = interior ? lerp(1.8, 1.0, saturate(sunDir.y / 0.6)) : 1.0;
+    // to the cabin somewhat, so its indirect light is lifted (up to 1.8x, plus a warm fill floor below) (1x at midday).
+    // Polish: x1.2 more at every time of day (the real car model's cabin is darker than the procedural one) and up to
+    // x1.6 for a low sun: golden hour (sun 7 deg) gets ~2.6x in all, midday 1.2x. The renderer's eye adaptation
+    // (lift-only exposure from the metered view out of the car) adds the rest in the golden-hour shade.
+    float lowSunA = 1 - saturate(sunDir.y / 0.6);
+    float adapt = interior ? lerp(1.0, 1.8, lowSunA) * (1.2 + 0.5 * lowSunA) : 1.0;
     float occ = s.ao * (interior ? 0.40 * adapt : 1.0);
     float3 irr = Irradiance(N);
     col += (1 - s.metal) * s.albedo / PI * irr * occ;

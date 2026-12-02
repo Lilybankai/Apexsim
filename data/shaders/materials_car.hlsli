@@ -6,7 +6,8 @@
 #include "materials.hlsli"
 
 Texture2D displayTex : register(t4);   // live dash / wheel screens atlas (1024x512, sRGB)
-Texture2D mirrorTex : register(t5);    // 3 mirror views side by side (HDR)
+Texture2D mirrorTex : register(t5);    // 4 mirror views side by side (HDR): rear camera, left, right, interior
+static const float kMirrorSlots = 4.0;
 
 // cabin parts are only drawn in the main views: the main eye gives the view vector inside material code
 float3 MainV(float3 wp) { return normalize(eyeMain.xyz - wp); }
@@ -181,10 +182,10 @@ void MatMirror(inout Surface s, float3 wp, float3 uva) {
     if (cam) ndc = float2((1 - 2 * saturate(uva.x)) * (matP.z > 0 ? matP.z : 1), 1 - 2 * saturate(uva.y));
     else {
         float4 cp = mul(float4(wp, 1), mirrorVP[k]);
-        float cv = k == 0 ? mirrorInfo.x : (k == 1 ? mirrorInfo.y : mirrorInfo.z);   // convex widening
+        float cv = k == 0 ? mirrorInfo.x : (k == 1 ? mirrorInfo.y : (k == 2 ? mirrorInfo.z : mirrorInfo.w));   // convex widening
         ndc = cp.xy / cp.w / max(cv, 1.0);
     }
-    float2 uv = float2((k + ndc.x * 0.5 + 0.5) / 3.0, 0.5 - ndc.y * 0.5);
+    float2 uv = float2((k + ndc.x * 0.5 + 0.5) / kMirrorSlots, 0.5 - ndc.y * 0.5);
     float3 c = mirrorTex.SampleLevel(sClamp, uv, 0).rgb;
     float edge = saturate(min(1 - abs(ndc.x), 1 - abs(ndc.y)) * 25);
     if (cam) {

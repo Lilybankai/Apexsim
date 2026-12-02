@@ -61,6 +61,7 @@ struct View {
 // Mirror glass uses MAT_MIRROR (p0 = slot): planar mirrors project the pixel; camera slots are mapped by mesh UV
 // (p1 = 1: horizontally flipped like a mirror image, which is how rear-view camera screens display).
 // convex > 1 (planar slots): widens the mirror's field of view by that factor, like a convex door mirror.
+// Slots: 0 rear-view camera, 1 left door, 2 right door, 3 interior mirror (Quality::interiorMirror; the cabin is drawn into it).
 struct MirrorDef { V3 bl, br, tl; bool enabled = false; bool camera = false; V3 pos, fwd, up; double vfovDeg = 30; double convex = 1.0; };
 
 struct FrameParams {
@@ -73,7 +74,7 @@ struct FrameParams {
     double altitude = 700;         // camera altitude ASL (m) for the atmosphere
     bool cabinShade = true;
     M4 carWorld = M4::Identity();  // car body -> world (cockpit shadow space)
-    MirrorDef mirrors[3];
+    MirrorDef mirrors[4];
     float wbTempShift = 0;         // white balance tweak (-1 cool .. 1 warm)
 };
 
@@ -87,6 +88,8 @@ struct Quality {
     float vegLod0 = 30, vegLod1 = 100, vegImp = 200;   // tree LOD switch distances (m): full mesh, reduced mesh, 3D billboard -> flat impostor
     float resScale = 1; bool dynRes = false; float dynTargetFps = 120;
     int aniso = 8; bool bloom = true; bool cloudShadows = true;
+    bool interiorMirror = true;    // live interior rear-view mirror (4th mirror slot); off on Low
+    bool cheapRoad = false;        // Low: asphalt with one scan sample and no procedural noise (materials.hlsli MatAsphalt)
     static Quality Preset(int p);
 };
 
@@ -125,21 +128,24 @@ public:
     void Begin(const FrameParams& fp);
     void Draw(int mesh, const M4& world, const Material& mat, uint32_t flags = 0);
     void DrawInstanced(int set, const InstLod* lods, int nLods);
-    void SetMirror(int k, const MirrorDef& m) { if (k >= 0 && k < 3) fp_.mirrors[k] = m; }
+    static const int kMirrorSlots = 4;
+    void SetMirror(int k, const MirrorDef& m) { if (k >= 0 && k < kMirrorSlots) fp_.mirrors[k] = m; }
     void SetCarWorld(const M4& w) { fp_.carWorld = w; }
     const FrameParams& Frame() const { return fp_; }
     void End();                           // renders everything, resolves, tonemaps to the back buffer / offscreen target
     void BindBackBuffer();                // for ImGui
     void Present(bool vsync);
     bool SaveScreenshot(const std::wstring& pngPath); // final image -> PNG (call before Present)
-    // mirror atlas (3 slots: rear camera, left, right) -> PNG; stats[slot][0 lower half, 1 upper half] = fraction of ground-like pixels
-    bool SaveMirrorAtlas(const std::wstring& pngPath, float stats[3][2]);
+    // mirror atlas (4 slots: rear camera, left, right, interior) -> PNG; stats[slot][0 lower half, 1 upper half] = fraction of ground-like pixels
+    bool SaveMirrorAtlas(const std::wstring& pngPath, float stats[4][2]);
     bool ReloadShaders();
     std::string LastError() const { return err_; }
     double GpuMs() const { return gpu_.total; }
     const GpuTimes& Gpu() const { return gpu_; }
     int DrawCalls() const { return drawCalls_; }
     float ResScale() const { return resScale_; }
+    float EyeAdapt() const { return eyeAdapt_; }   // eye adaptation exposure lift (1 = none)
+    float EyeKey() const { return eyeKey_; }       // metered log-average luminance (exposed scene units)
     bool Offscreen() const { return offscreen_; }
     // device removed / reset (driver crash, GPU change): the caller rebuilds the renderer and the scene
     bool DeviceLost() const { return deviceLost_; }
@@ -171,6 +177,7 @@ private:
     enum PassKind { PASS_MAIN, PASS_MIRROR, PASS_CSM, PASS_COCKPIT };
     struct Pass {
         PassKind kind; std::vector<ViewGpu> views; std::vector<Frustum> fr; std::vector<D3D11_VIEWPORT> vps;
+        int interiorView = -1;            // mirror pass: the interior mirror's view (also draws the cabin)
         V3 lodEye; bool arraySlices = false; // shadow: views go to array slices (RT index) instead of viewports
         ID3D11DepthStencilView* const* sliceDsv = nullptr;
     };
@@ -187,7 +194,7 @@ private:
     void DrawRecords(Pass& p, std::vector<Rec>& recs, int phase);
     void SetupCascades(Pass& p);
     void SetupCockpitShadow(Pass& p);
-    void SetupMirrors(Pass& p);
+    void SetupMirrors(Pass& p, bool drawMain, bool drawInterior);
     void SkyPass();
     void PostPass();
     void UpdateTimers();
@@ -208,6 +215,11 @@ private:
     static const int kBloom = 6;
     ID3D11Texture2D* bloomTex_[kBloom] = {}; ID3D11RenderTargetView* bloomRtv_[kBloom] = {}; ID3D11ShaderResourceView* bloomSrv_[kBloom] = {};
     int bloomW_[kBloom] = {}, bloomH_[kBloom] = {};
+    // eye adaptation: the smallest bloom level is copied to a staging ring and read back a few frames later
+    static const int kEye = 3;
+    ID3D11Texture2D* eyeStage_[kEye] = {}; bool eyeBusy_[kEye] = {};
+    float eyeAdapt_ = 1, eyeKey_ = 0; double eyeT_ = -1; std::vector<float> eyeLum_;
+    void EyeAdaptation();
     // shadows
     ID3D11Texture2D* csmTex_ = nullptr; ID3D11DepthStencilView* csmDsvAll_ = nullptr; ID3D11DepthStencilView* csmDsv_[4] = {}; ID3D11ShaderResourceView* csmSrv_ = nullptr;
     ID3D11Texture2D* cpTex_ = nullptr; ID3D11DepthStencilView* cpDsv_ = nullptr; ID3D11ShaderResourceView* cpSrv_ = nullptr;
@@ -215,7 +227,7 @@ private:
     // mirrors
     ID3D11Texture2D* mirTex_ = nullptr; ID3D11RenderTargetView* mirRtv_ = nullptr; ID3D11ShaderResourceView* mirSrv_ = nullptr;
     ID3D11Texture2D* mirDepth_ = nullptr; ID3D11DepthStencilView* mirDsv_ = nullptr; int mirW_ = 0, mirH_ = 0;
-    M4 mirrorVP_[3]; bool mirrorOn_[3] = {}; float mirrorConvex_[3] = {1, 1, 1};
+    M4 mirrorVP_[kMirrorSlots]; bool mirrorOn_[kMirrorSlots] = {}; float mirrorConvex_[kMirrorSlots] = {1, 1, 1, 1};
     // sky
     ID3D11Texture2D* skyTex_ = nullptr; ID3D11RenderTargetView* skyRtv_ = nullptr; ID3D11ShaderResourceView* skySrv_ = nullptr;
     ID3D11Texture2D* irrTex_ = nullptr; ID3D11RenderTargetView* irrRtv_ = nullptr; ID3D11ShaderResourceView* irrSrv_ = nullptr;

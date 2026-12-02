@@ -949,6 +949,24 @@ void CarModel::Setup(const CarParams& cp, const std::vector<MeshCPU>& cpu) {
         mirrorLocal_[k].enabled = true;
         Log("car model: door mirror %c glass %.0f x %.0f mm at (%.3f %.3f %.3f)", k == 1 ? 'L' : 'R', hw * 2000, hh * 2000, Cc.x, Cc.y, Cc.z);
     }
+    // ---- interior mirror (top of the windscreen): glass plane from the model, aimed so the driver looks straight
+    // back through the rear window (a real driver sets it so); the view also draws the cabin behind the seat ----
+    {
+        auto ms = groupsOf(P_MIRROR_C);
+        V3 c, n;
+        if (FitPlane(ms, c, n)) {
+            V3 toE = Norm(eyeBase_ - c); if (Dot(n, toE) < 0) n = -n;
+            V3 R, U; PlaneFrame(n, R, U);
+            double e[4]; extents(ms, c, R, U, e);
+            V3 Cc = c + R * ((e[0] + e[1]) * 0.5) + U * ((e[2] + e[3]) * 0.5);
+            mirC_[3] = Cc; mirN0_[3] = n; mirRd_[3] = Norm(V3{-Cc.x, -0.06, -1.40 - Cc.z});   // toward the rear window centre (x 0, z -1.4)
+            double hw = (e[1] - e[0]) * 0.5, hh = (e[3] - e[2]) * 0.5;
+            mirrorLocal_[3].bl = Cc - R * hw - U * hh; mirrorLocal_[3].br = Cc + R * hw - U * hh; mirrorLocal_[3].tl = Cc - R * hw + U * hh;
+            mirrorLocal_[3].enabled = hw > 0.03 && hh > 0.01;
+            const double ang = 2 * std::acos(Clamp(std::fabs(MirrorRot(3).w), 0.0, 1.0)) / kDeg;
+            Log("car model: interior mirror glass %.0f x %.0f mm at (%.3f %.3f %.3f), re-aimed by %.1f deg", hw * 2000, hh * 2000, Cc.x, Cc.y, Cc.z, ang);
+        }
+    }
     // ---- rear-view camera: at the rear edge of the roof, looking back and down over the deck and the wing ----
     mirrorLocal_[0].camera = true; mirrorLocal_[0].enabled = true;
     mirrorLocal_[0].pos = {0, 0.875, -1.36};
@@ -1043,6 +1061,9 @@ void CarModel::Draw(Renderer& r, const RenderState& s, const CarParams& cp, cons
     };
     const Quality& q = r.GetQuality();
     double slotAspect = q.mirrorH > 0 ? (double)q.mirrorW / q.mirrorH : 2.9;
+    // APEXSIM_INTMIRROR=0: interior mirror off (dark glass) for A/B profiling
+    static const bool intMirrorEnv = [] { const char* e = getenv("APEXSIM_INTMIRROR"); return !(e && e[0] == '0'); }();
+    const bool interiorLive = intMirrorEnv && q.interiorMirror && q.mirrorW > 0 && mirrorLocal_[3].enabled;
     // APEXSIM_CARHIDE=a,b,...: hide groups whose material name contains one of the strings (inspection)
     static const std::vector<std::string> hide = [] {
         std::vector<std::string> v; const char* e = getenv("APEXSIM_CARHIDE"); std::string s = e ? e : ""; size_t p = 0;
@@ -1069,8 +1090,9 @@ void CarModel::Draw(Renderer& r, const RenderState& s, const CarParams& cp, cons
             case P_CAMSCREEN: m.p2 = (float)std::min(1.0, camAspect_ / slotAspect); break;
             default: break;
         }
-        if (gr.part == P_MIRROR_L || gr.part == P_MIRROR_R) {
-            int k = gr.part == P_MIRROR_L ? 1 : 2;
+        if (gr.part == P_MIRROR_C && interiorLive) { m = Material{}; m.id = MAT_MIRROR; m.p0 = 3; }
+        if (gr.part == P_MIRROR_L || gr.part == P_MIRROR_R || (gr.part == P_MIRROR_C && interiorLive)) {
+            int k = gr.part == P_MIRROR_L ? 1 : (gr.part == P_MIRROR_R ? 2 : 3);
             const V3& C = mirC_[k];
             M4 glass = M4::Translate((float)-C.x, (float)-C.y, (float)-C.z) * M4::FromRT(MirrorRot(k), C) * car;
             r.Draw(gr.mesh, glass, m, fl);
@@ -1087,9 +1109,9 @@ void CarModel::Draw(Renderer& r, const RenderState& s, const CarParams& cp, cons
             r.Draw(stalk_, sc * M4::Translate((float)b0.x, (float)b0.y, (float)b0.z) * car, pm, DF_CABIN | DF_INTERIOR | DF_NO_MIRROR);
         }
     }
-    // mirror views: slot 0 rear-view camera, 1/2 door mirrors (glass re-aimed for the current eye + trims)
-    for (int k = 0; k < 3; k++) {
-        if (!mirrorLocal_[k].enabled) continue;
+    // mirror views: slot 0 rear-view camera, 1/2 door mirrors (glass re-aimed for the current eye + trims), 3 interior
+    for (int k = 0; k < 4; k++) {
+        if (!mirrorLocal_[k].enabled || (k == 3 && !interiorLive)) continue;
         MirrorDef md = mirrorLocal_[k];
         if (md.camera) { md.pos = s.pos + s.rot.Rot(md.pos); md.fwd = s.rot.Rot(md.fwd); md.up = s.rot.Rot(md.up); }
         else {
@@ -1097,7 +1119,7 @@ void CarModel::Draw(Renderer& r, const RenderState& s, const CarParams& cp, cons
             md.bl = s.pos + s.rot.Rot(C + mq.Rot(mirrorLocal_[k].bl - C));
             md.br = s.pos + s.rot.Rot(C + mq.Rot(mirrorLocal_[k].br - C));
             md.tl = s.pos + s.rot.Rot(C + mq.Rot(mirrorLocal_[k].tl - C));
-            md.convex = 1.55;
+            md.convex = k == 3 ? 1.0 : 1.55;   // the interior mirror is flat
         }
         r.SetMirror(k, md);
     }

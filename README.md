@@ -2,7 +2,17 @@
 
 The car is the 2026 BMW M4 GT3 EVO (public specs plus GT3 class estimates). The physics runs at 1 kHz internally, with tyres and drivetrain at 4 kHz. Force feedback comes straight from the tyre and rack physics in the same loop. The view is locked to the cockpit, and the three screens use correct off-axis projection.
 
-The plan and milestones are in [PLAN.md](PLAN.md). **Current milestone: M7 (track surface): NSW 5 m DEM elevation and cambers, a shared road surface map (grip, micro-bumps, audio, shader) and an optimised racing line; see "Track surface" below.** M6: real car model (private), see "Real car model" below. M5 (ship the demo): A first-run setup wizard, an Esc main/pause menu with Settings and Controls screens, a drivable keyboard/gamepad fallback, lap validity (track limits) with a live delta to a saved personal best, an optional minimal HUD and virtual dash offset, the M4 visual fixes, a performance pass, crash-safe force feedback and device-loss recovery, `apexsim.log`, and `package.bat` for the player zip (see the sections below). **M4 (stunning pass): Physically based sky and sun with time-of-day presets, cascaded sun shadows plus a dedicated cockpit shadow map, scanned CC0 PBR materials, eucalyptus trees and trackside scenery, a detailed GT3 cockpit with live screens and working mirrors, bloom and AgX tonemapping, quality presets, dynamic resolution, GPU timing and a benchmark mode. Mount Panorama (Bathurst) is the default track; the flat M1 test circuit is still available with `-track test`.**
+The plan and milestones are in [PLAN.md](PLAN.md). **Milestones M0-M7 are done; the final polish pass is done too** (quieter, non-hollow wind; readable golden-hour cabin with eye adaptation; a cheaper Low road; a live interior mirror; see "Polish" below). M7 (track surface): NSW 5 m DEM elevation and cambers, a shared road surface map (grip, micro-bumps, audio, shader) and an optimised racing line; see "Track surface" below.** M6: real car model (private), see "Real car model" below. M5 (ship the demo): A first-run setup wizard, an Esc main/pause menu with Settings and Controls screens, a drivable keyboard/gamepad fallback, lap validity (track limits) with a live delta to a saved personal best, an optional minimal HUD and virtual dash offset, the M4 visual fixes, a performance pass, crash-safe force feedback and device-loss recovery, `apexsim.log`, and `package.bat` for the player zip (see the sections below). **M4 (stunning pass): Physically based sky and sun with time-of-day presets, cascaded sun shadows plus a dedicated cockpit shadow map, scanned CC0 PBR materials, eucalyptus trees and trackside scenery, a detailed GT3 cockpit with live screens and working mirrors, bloom and AgX tonemapping, quality presets, dynamic resolution, GPU timing and a benchmark mode. Mount Panorama (Bathurst) is the default track; the flat M1 test circuit is still available with `-track test`.**
+
+## What to try first
+
+1. Run `build\APEXSIM.exe`. The setup wizard runs on the first start. Pick your 120 fps goal in its last step and let the 3-second GPU test choose the preset (High on the RTX 5070 at 7680x1440).
+2. **Esc > Drive**, then do two or three laps of Bathurst at your own pace. The tyres warm up over the first lap.
+3. Listen at the top of Conrod Straight (about 280 km/h). The engine stays in front, and the wind is a soft, low roar under it, with no whistle and no level wander. **F1 > Audio** has the levels.
+4. **Esc > Settings > Graphics > Time of day > Golden hour**, then drive into the low sun up the Mountain. The cabin, the cage and the dash stay readable, and the exposure lifts a little in the shade of the trees.
+5. Glance up and to the right at the interior mirror (Medium and above): it is live now, alongside the door mirrors and the rear camera screen on the dash.
+6. Rough old surface on the Mountain, smooth Conrod: feel it in the rim. Ride the kerbs at the Cutting and Forrest's Elbow.
+7. If the frame rate dips, turn on dynamic resolution or go one preset down. Low now has a cheaper road material for GTX 1660 class cards.
 
 ## Graphics
 
@@ -10,21 +20,29 @@ The plan and milestones are in [PLAN.md](PLAN.md). **Current milestone: M7 (trac
 
 | Preset | MSAA | Sun shadows | Mirrors | Vegetation | Tree LODs (full / reduced / 3D billboard) | Grass |
 |---|---|---|---|---|---|---|
-| Low (GTX 1660 class) | 2x | 1024, 2 cascades, 110 m | 320x112, every 2nd frame | 45%, 900 m | 18 / 60 / 120 m | off |
-| Medium | 4x | 2048, 3 cascades, 160 m | 400x140 | 70%, 1200 m | 24 / 80 / 160 m | 30 m |
-| High | 4x | 2048, 4 cascades, 220 m, soft contact-hardening | 512x176 | 100%, 1600 m | 30 / 100 / 200 m | 55 m |
-| Ultra | 4x | 3072, 4 cascades, 260 m, 16 taps | 576x200 | 100%, 1800 m | 36 / 120 / 240 m | 60 m |
+| Low (GTX 1660 class) | 2x | 1024, 2 cascades, 110 m | 320x112, every 2nd frame, interior mirror dark glass | 45%, 900 m | 18 / 60 / 120 m | off |
+| Medium | 4x | 2048, 3 cascades, 160 m | 400x140, interior mirror every 2nd frame | 70%, 1200 m | 24 / 80 / 160 m | 30 m |
+| High | 4x | 2048, 4 cascades, 220 m, soft contact-hardening | 512x176, interior mirror every 2nd frame | 100%, 1600 m | 30 / 100 / 200 m | 55 m |
+| Ultra | 4x | 3072, 4 cascades, 260 m, 16 taps | 576x200, interior mirror every 2nd frame | 100%, 1800 m | 36 / 120 / 240 m | 60 m |
 
-Benchmark (`-bench WxH`, one autopilot lap of Bathurst, RTX 5070, M5):
+Benchmark (`-bench WxH`, one autopilot lap of Bathurst, RTX 5070, after the polish pass, with the real car model and M7's Bathurst):
 
 | Preset | 7680×1440 avg / 1% low fps | GPU ms avg / p99 | 1920×1080 avg / 1% low fps | GPU ms avg |
 |---|---|---|---|---|
-| Low | 223.5 / 160.3 | 3.98 / 5.50 | 781 / 479 | 1.06 |
-| Medium | 147.0 / 105.9 | 6.23 / 8.77 | 487 / 307 | 1.77 |
-| High | 134.9 / 95.4 | 6.85 / 9.95 | 433 / 272 | 2.01 |
-| Ultra | 123.9 / 91.8 | 7.50 / 10.51 | 379 / 238 | 2.31 |
+| Low | 192.6 / 148.4 | 4.67 / 5.96 | 639 / 412 | 1.33 |
+| Medium | 136.9 / 105.6 | 6.75 / 8.76 | 424 / 296 | 2.05 |
+| High | 127.0 / 100.1 | 7.32 / 9.54 | 387 / 268 | 2.26 |
+| Ultra | 120.0 / 93.2 | 7.83 / 10.20 | 351 / 247 | 2.50 |
 
-(M4 at 7680×1440 High: 129.3 / 89.3 fps, 7.15 ms.) M6 with the real car model (457k triangles, 41 draw groups), same run: 7680×1440 Low 190.3 / 148.2, Medium 139.8 / 108.7, High 129.6 / 101.6, Ultra 121.3 / 93.8 fps (High GPU 7.16 ms); 1920×1080 High 397 / 278 fps. The procedural cockpit measured 131.7 / 93.4 fps at 7680×1440 High in the same session. Profiling at High showed the vegetation impostor LODs (1.7 ms), the near-track trees (1.25 ms) and tree shadows (0.4 ms) as the big costs. M5 shades distant foliage and impostors with a light model (no specular terms), skips shading leaf pixels that the sharpened alpha-to-coverage would drop, evaluates cloud shadows and aerial perspective per vertex for regular meshes (not for the dense vegetation, where per-vertex work cost more than it saved), and updates the car screens every second frame above 90 fps. `-benchpreset N` runs the whole lap at one preset; `APEXSIM_VEGDBG` (bits: 1 far, 2 mid, 4 near band off, 8 no grass, 16 no tree shadows, 64 no impostors, 256 no LOD crossfade) and `APEXSIM_VEGIMP=<m>` are profiling switches. Dynamic resolution (on by default after the setup's GPU test) holds the frame-rate goal in the heaviest sections.
+History at 7680×1440 (avg / 1% low fps):
+
+| Version | Low | High |
+|---|---|---|
+| M5, procedural cockpit | 223.5 / 160.3 | 134.9 / 95.4 |
+| M7, real car model (measured during polish, before the Low road change) | 182.8 / 141.1 | 126.3 / 99.2 |
+| Polish | 192.6 / 148.4 | 127.0 / 100.1 |
+
+The polish pass made Low's road material cheaper: Low GPU time fell from 4.84 to 4.65 ms. It also added the interior mirror on Medium and above: +0.04 ms on High (High without it, `APEXSIM_INTMIRROR=0`, ran 128.0 / 100.2). Run-to-run noise is about ±1 fps. (M4 at 7680×1440 High: 129.3 / 89.3 fps, 7.15 ms.) M6 with the real car model (457k triangles, 41 draw groups), same run: 7680×1440 Low 190.3 / 148.2, Medium 139.8 / 108.7, High 129.6 / 101.6, Ultra 121.3 / 93.8 fps (High GPU 7.16 ms); 1920×1080 High 397 / 278 fps. The procedural cockpit measured 131.7 / 93.4 fps at 7680×1440 High in the same session. Profiling at High showed the vegetation impostor LODs (1.7 ms), the near-track trees (1.25 ms) and tree shadows (0.4 ms) as the big costs. M5 shades distant foliage and impostors with a light model (no specular terms), skips shading leaf pixels that the sharpened alpha-to-coverage would drop, evaluates cloud shadows and aerial perspective per vertex for regular meshes (not for the dense vegetation, where per-vertex work cost more than it saved), and updates the car screens every second frame above 90 fps. `-benchpreset N` runs the whole lap at one preset; `APEXSIM_VEGDBG` (bits: 1 far, 2 mid, 4 near band off, 8 no grass, 16 no tree shadows, 64 no impostors, 256 no LOD crossfade) and `APEXSIM_VEGIMP=<m>` are profiling switches. Dynamic resolution (on by default after the setup's GPU test) holds the frame-rate goal in the heaviest sections.
 
 M5: tree LODs are chosen per tree (not per chunk) and cross-faded with a complementary screen-space dither over a band of ~15 % of the switch distance, so trees no longer pop at 30 m / 100 m or at the draw distance. Sign boards hash a rounded per-board seed (the old interpolated seed produced per-pixel speckle) and fade their design to its average coverage when it gets small; the chain-link fences use an exact box-filtered wire coverage (no moiré). Cloud shadows are evaluated per vertex. The car's live screens render into a 2048×1024 atlas with mips and large display fonts, sampled anisotropically.
 
@@ -41,7 +59,7 @@ When the user's local BMW M4 GT3 EVO glTF is present, it replaces the procedural
 - **Alignment:** found from the four tyres: their centres put the axles on the physics wheelbase (the model measures 2.917 m, scale 1.000), the tyre bottoms on the ground at the CoG height; the model is Y-up and right-handed, so X is mirrored into our left-handed car space. Model tracks 1.684 / 1.680 m and tyre radius 0.349 m against the physics 1.70 / 1.66 m and 0.34 / 0.355 m (wheels are only drawn into the mirrors).
 - **Eye point:** taken from the model: on the steering wheel's centre line (x = -0.308 m, 6 cm inboard of the procedural eye), 0.17 m above and 0.54 m behind the wheel centre at the default seat (head against the headrest, about 0.19 m under its top). The seat offsets in the settings stay relative to it, so the default seat (-13.6 cm, -1 cm) gives that eye. The real car's cabin is tighter than the procedural one: the padded cage bar at the top of the windscreen sits about 2 degrees above the eye line and the dash top about 7 degrees below, which matches the proportions of the onboard reference frames.
 - **Livery and logos:** the body uses the generic steel-blue paint; decals, banners, number plates, the data-logger plate, sponsor panels, the steering-wheel hub decals and the baked digit fields are not drawn, the harness straps are plain, and the button/decal atlases that kept parts use have their brand lettering and roundels painted out at bake time.
-- **Live parts:** the steering wheel group turns about the wheel's own face normal through its centre; the Bosch-style display and the rear-view camera screen (right of the display, as in the real car) show the live dash and the rear camera; the 10 shift LEDs above the display and the two LED rings on the wheel run the shift-light pattern (blue flashing on the limiter); the three knob rings on the wheel show TC, ABS and MAP positions; the pit/fuel/light LEDs are off; the door mirror glass uses the mirror views with the M5 auto-aim (the housings are kept out of the mirror views). The interior mirror is dark glass for now.
+- **Live parts:** the steering wheel group turns about the wheel's own face normal through its centre; the Bosch-style display and the rear-view camera screen (right of the display, as in the real car) show the live dash and the rear camera; the 10 shift LEDs above the display and the two LED rings on the wheel run the shift-light pattern (blue flashing on the limiter); the three knob rings on the wheel show TC, ABS and MAP positions; the pit/fuel/light LEDs are off; the door mirror glass uses the mirror views with the M5 auto-aim (the housings are kept out of the mirror views). The interior mirror is live on Medium and above (see "Polish").
 
 ## Track surface (M7)
 
@@ -68,6 +86,20 @@ When the user's local BMW M4 GT3 EVO glTF is present, it replaces the procedural
 - **Racing line:** `physics_test -bakeline bathurst` optimises the line for minimum lap time and writes `data\tracks\bathurst\line.csv`. It runs coordinate descent on smooth ±40 m lateral bumps over a quasi-steady-state speed model, starting from the minimum-curvature line, and takes about 7 s. Bumps that would leave the road are rejected rather than clamped, so the line has no kinks. The file is keyed by a geometry hash; if the track is regenerated, the loader falls back to minimum curvature until the line is re-baked. The autopilot, the rubbered line and the renderer all use it.
   - **Controller:** the autopilot now measures its error against the line's own nearest point and arc length. Lateral error dropped from ~2 m to under 0.7 m in corners. Its speed profile accounts for camber and scales with tyre temperature grip, and its driver margin went from 0.69 to 0.75 µ.
   - **Result:** headless laps went from 2:14.54 to 2:08.5 (0 wall hits, 0 resets).
+
+## Polish (final pass)
+
+- **Wind noise:** the old wind voice was white noise through a 3-pole low-pass that opened up to 1.3 kHz. That made a flat band with a cliff edge, which sounded hollow and whistly at speed. The new voice is pink-ish noise through first-order filters only: a high-pass at 80 Hz, a low-pass that opens slightly with speed (470 Hz at 150 km/h, 610 Hz at 280 km/h), a fixed pole at 1.7 kHz and a high shelf above 800 Hz that deepens with speed (-2.5 to -6 dB). It has no gust modulation at all, and at 280 km/h it is about 7 dB(A) quieter than before. `audio_test -wind` checks it at 150, 220 and 280 km/h:
+  - no spectral peak more than 4 dB above the 1/3-octave envelope (measured +0.9 dB)
+  - 0.5-1.5 kHz at least 6 dB below 0.1-0.4 kHz (measured -6.9 to -7.4 dB; the old voice measured -3.6 to +0.1 dB)
+  - no hiss above 3 kHz (-32 dB)
+  - envelope modulation within 1.2x of a phase-randomised stationary copy of itself, with no concentrated rate
+- **Golden-hour cabin:**
+  - The cabin's indirect light gets 1.2x at every time of day and up to 1.6x more for a low sun, about 2.6x in all at golden hour.
+  - A lift-only eye adaptation adds the rest. The renderer meters the view out of the car: the 60th-95th percentile band of the smallest bloom level, read back without stalling. When that view is dim, the exposure rises by up to +0.7 EV, adapting over about 1 s. It never drops below the time-of-day exposure, so midday renders as before (measured: identical outside brightness).
+  - In the golden-hour shade the cabin went from about 6/255 to 15-20/255 and the outside from 30 to 35-40. The dash is readable at all three times of day.
+- **Low preset road:** on Low (`Quality::cheapRoad`), the asphalt takes one scan sample (no anti-tiling, no close-range detail) plus the surface map, and the procedural noise terms use their means. That is about 10 fewer texture fetches. The other presets are unchanged.
+- **Interior mirror:** this is a 4th slot in the mirror atlas. The glass is fitted from the model and aimed through the middle of the rear window. Its view also draws the cabin (cage, seat) behind the driver, at 0.6x the mirror draw distance and without trees. It renders every second frame, and the mirror projections are now recomputed every frame, so a slot that is not redrawn stays registered to the glass. That also fixes Low's every-second-frame door mirrors. It costs about 0.04 ms on High (0.1 ms at the full rate). `APEXSIM_INTMIRROR=0` turns it off for A/B profiling.
 
 ## Run
 
