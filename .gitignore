@@ -8,7 +8,12 @@ shots/
 .vs/
 tools/trackgen/cache/
 nul
-data/sounds/
+# recorded engine sound: only the runtime files are tracked (see data/sounds/NOTICE.txt)
+data/sounds/engine/_unused/
+data/sounds/engine/_work/
+data/sounds/engine/preview_*.wav
+data/sounds/engine/*.csv
+data/sounds/engine/*report*.txt
 tools/textures/cache/
 tools/textures/bin/
 build_audio/
@@ -18,4 +23,5 @@ dist/
 shadercache/
 apexsim.log
 personal_best_*.txt
-data/cars/*/model/
+# car model: the source .glb is tracked (see model/LICENSE.txt); the bake cache is rebuilt locally
+data/cars/*/model/cache/

@@ -1,0 +1,17 @@
+PERSONAL TEST PROJECT - NO COMMERCIAL INTENT
+============================================
+
+APEXSIM is a personal, non-commercial test / tech-demo project. Nothing in this folder is sold,
+licensed or used for any commercial purpose.
+
+Engine sound (engine/grains.bin, engine/grains.ini, engine/engine.ini, engine/pops/*.wav):
+  Short grains and one-shot pops extracted from the publicly available onboard video
+  "RAW BMW Power 4K GT3 POV in Portimao" by Fabio Rauer (YouTube, video id O3QPSmRaabg).
+  All rights in the original recording remain with its owner. This is temporary placeholder audio
+  until the project author records their own; it is not offered under any licence.
+
+Trademarks: BMW and related names are trademarks of their respective owner. APEXSIM is not
+affiliated with, sponsored or endorsed by BMW or by the video's author.
+
+Rights holders: if you would like this material removed, open an issue on the repository and it
+will be taken down. Any future release of APEXSIM will use commercially licensed or original audio.

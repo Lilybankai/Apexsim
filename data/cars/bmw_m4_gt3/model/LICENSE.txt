@@ -1,0 +1,19 @@
+PERSONAL TEST PROJECT - NO COMMERCIAL INTENT
+============================================
+
+APEXSIM is a personal, non-commercial test / tech-demo project. Nothing in this folder is sold,
+licensed or used for any commercial purpose.
+
+Car model: source/bmw_m4_gt3_evo.glb
+  "BMW M4 GT3 EVO" by VTX on Sketchfab
+  https://sketchfab.com/3d-models/bmw-m4-gt3-evo-2bb94e090bdbb4df28ac34bc50df51d19
+  Licence: Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)
+  https://creativecommons.org/licenses/by-nc-sa/4.0/
+  The file is unmodified. At run time APEXSIM hides the livery, decals and logos and applies a
+  plain paint; any derived data (the local bake cache) is likewise CC BY-NC-SA 4.0.
+
+Trademarks: BMW, M4 and related names, logos and designs are trademarks of their respective
+owner. APEXSIM is not affiliated with, sponsored or endorsed by BMW or by the model's author.
+
+Rights holders: if you would like this material removed, open an issue on the repository and it
+will be taken down. Any future release of APEXSIM will use commercially licensed assets instead.
