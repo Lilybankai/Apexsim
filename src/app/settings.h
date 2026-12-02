@@ -61,8 +61,16 @@ struct AppSettings {
     int absLevel = 4, tcLevel = 4;
     double brakeBias = 0.57;
     int setupDone = 0;          // first-run setup wizard completed (version)
+    // settings profiles (src/app/profiles.h): the profile last loaded / saved, kept in apexsim.ini [app]
+    std::string activeProfile;  // its file name in profiles\ ("" = none)
+    int activeProfileCats = 0;  // what was applied from it (ProfileCat bits), for the "modified" marker
     void Load();
     void Save() const;
     bool loaded = false;        // an apexsim.ini existed
     bool readOnly = false;      // test runs: never write apexsim.ini
 };
+
+// All the setting keys of apexsim.ini to / from an Ini (load: missing keys keep the current values).
+// Profiles reuse it so a profile file has exactly the same sections and keys as apexsim.ini.
+class Ini;
+void BindSettingsIni(Ini& ini, AppSettings& a, bool load);

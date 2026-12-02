@@ -27,6 +27,32 @@ bool Ini::Load(const std::string& path) {
     return true;
 }
 
+void Ini::Parse(const std::string& text) {
+    std::string sec;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t e = text.find('\n', pos); if (e == std::string::npos) e = text.size();
+        std::string l = Trim(text.substr(pos, e - pos)); pos = e + 1;
+        if (l.empty() || l[0] == ';' || l[0] == '#') continue;
+        if (l[0] == '[') { size_t b = l.find(']'); sec = Trim(l.substr(1, b == std::string::npos ? std::string::npos : b - 1)); continue; }
+        size_t eq = l.find('=');
+        if (eq == std::string::npos) continue;
+        std::string v = Trim(l.substr(eq + 1));
+        size_t c = v.find(" ;"); if (c != std::string::npos) v = Trim(v.substr(0, c));
+        d_[sec][Trim(l.substr(0, eq))] = v;
+    }
+}
+
+std::string Ini::ToString() const {
+    std::string o;
+    for (auto& [sec, kv] : d_) {
+        o += "[" + sec + "]\r\n";
+        for (auto& [k, v] : kv) o += k + "=" + v + "\r\n";
+        o += "\r\n";
+    }
+    return o;
+}
+
 bool Ini::Save(const std::string& path) const {
     FILE* f = fopen(path.c_str(), "wb");
     if (!f) return false;

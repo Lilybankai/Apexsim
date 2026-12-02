@@ -189,7 +189,8 @@ bool AudioEqWidget(AudioSettings& a) {
 
 // ------------------------------------------------------------------------------------------------
 void Menu::Open(Screen s, int tab) {
-    if (s == Screen::Settings || s == Screen::Controls || s == Screen::Quit) back_ = screen_ == Screen::None ? Screen::None : Screen::Main;
+    if (s == Screen::Settings || s == Screen::Controls || s == Screen::Quit || s == Screen::Profiles) back_ = screen_ == Screen::None ? Screen::None : Screen::Main;
+    if (s == Screen::Profiles) { profBack_ = screen_ == Screen::Settings ? Screen::Settings : Screen::Main; pu_.mode = ProfUi::List; pu_.refreshed = false; }
     screen_ = s; tab_ = tab;
     if (s == Screen::Wizard) wizStep_ = 0;
 }
@@ -200,6 +201,7 @@ void Menu::OnEscape() {
         case Screen::None: screen_ = Screen::Main; break;
         case Screen::Main: screen_ = Screen::None; break;
         case Screen::Wizard: screen_ = Screen::Main; break;
+        case Screen::Profiles: if (pu_.mode != ProfUi::List) pu_.mode = ProfUi::List; else screen_ = profBack_; break;
         default: screen_ = back_ == Screen::None ? Screen::None : Screen::Main; break;
     }
 }
@@ -229,6 +231,7 @@ void Menu::Draw(MenuContext& c, const SimStatus& st) {
             break;
         case Screen::Wizard: DrawWizard(c, st); break;
         case Screen::Quit: DrawQuit(c); break;
+        case Screen::Profiles: DrawProfiles(c, st); break;
         default: break;
     }
     ImGui::PopStyleVar(3);
@@ -236,7 +239,7 @@ void Menu::Draw(MenuContext& c, const SimStatus& st) {
 
 // ------------------------------------------------------------------------------------------------
 void Menu::DrawMain(MenuContext& c, const SimStatus& st) {
-    PlaceWindow(c, 0.42f, 0.78f, 560);
+    PlaceWindow(c, 0.42f, 0.84f, 560);
     ImGui::SetNextWindowBgAlpha(0.90f);
     if (!ImGui::Begin("##main", nullptr, kMenuFlags)) { ImGui::End(); return; }
     if (ImFont* f = UiFontBig()) { ImGui::PushFont(f); ImGui::SetWindowFontScale(0.62f); }
@@ -256,6 +259,12 @@ void Menu::DrawMain(MenuContext& c, const SimStatus& st) {
     ImGui::Spacing();
     if (BigButton("Settings", bw)) Open(Screen::Settings, 0);
     if (BigButton("Controls", bw)) Open(Screen::Controls);
+    {   // the active profile in the label (one line less than a status line)
+        std::string lb = "Profiles (save, load, share settings)";
+        if (c.profiles && c.profiles->HaveActive())
+            lb = "Profiles  -  " + c.profiles->ActiveName() + (c.profiles->Modified(*c.settings) ? "  (modified)" : "");
+        if (BigButton((lb + "###profiles").c_str(), bw)) Open(Screen::Profiles);
+    }
     if (BigButton("Setup wizard", bw)) Open(Screen::Wizard);
     ImGui::Spacing();
     if (BigButton("Quit to desktop", bw)) Open(Screen::Quit);
@@ -278,6 +287,302 @@ void Menu::DrawQuit(MenuContext& c) {
         if (BigButton("Cancel", bw)) screen_ = Screen::Main;
     }
     ImGui::End();
+}
+
+// ------------------------------------------------------------------------------------------------
+// Profiles: save / load / share settings files (src/app/profiles.h)
+namespace {
+void CopyStr(char* dst, size_t n, const std::string& s) { snprintf(dst, n, "%s", s.c_str()); }
+const ImVec4 kGood(0.4f, 1, 0.5f, 1), kWarn(1, 0.75f, 0.3f, 1), kBad(1, 0.45f, 0.4f, 1), kAccent(0.5f, 0.9f, 1, 1);
+}
+
+void Menu::ProfileStatusLine(MenuContext& c) {
+    if (!c.profiles) return;
+    if (!c.profiles->HaveActive()) { Hint("Profile: none (settings not saved as a profile yet)"); return; }
+    bool mod = c.profiles->Modified(*c.settings);
+    ImGui::TextColored(ImVec4(0.62f, 0.66f, 0.72f, 1), "Profile:"); ImGui::SameLine(0, 6);
+    ImGui::TextColored(kAccent, "%s", c.profiles->ActiveName().c_str());
+    if (mod) { ImGui::SameLine(0, 6); ImGui::TextColored(kWarn, "* modified since load"); }
+}
+
+void Menu::BeginLoad(MenuContext& c, const std::string& file) {
+    std::string err;
+    if (!c.profiles->Load(file, *c.settings, pu_.pending, pu_.pendingInfo, &pu_.rejected, &err)) {
+        pu_.msg = "Cannot load " + file + ": " + err; pu_.msgErr = true; pu_.msgUntil = ImGui::GetTime() + 8; return;
+    }
+    const AppSettings& s = *c.settings;
+    pu_.here = CurrentMachine(s, c.display.monitors, c.display.monW, c.display.monH, c.display.spanned);
+    pu_.foreign = !ProfileSameMachine(pu_.here, pu_.pendingInfo.machine);
+    int mask = ProfileDefaultCats(pu_.here, pu_.pendingInfo.machine, &pu_.keepStrength);
+    for (int i = 0; i < PC_Count; i++) pu_.cats[i] = (mask >> i) & 1;
+    pu_.mode = ProfUi::Load;
+}
+
+void Menu::DrawProfiles(MenuContext& c, const SimStatus& st) {
+    (void)st;
+    PlaceWindow(c, 0.86f, 0.88f, 1180);
+    ImGui::SetNextWindowBgAlpha(0.94f);
+    if (!ImGui::Begin("##profiles", nullptr, kMenuFlags | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) { ImGui::End(); return; }
+    ProfileStore* ps = c.profiles;
+    Heading("Profiles");
+    if (!ps) { Hint("Profiles are not available."); ImGui::End(); return; }
+    if (!pu_.refreshed) { ps->EnsureDir(); ps->Refresh(); pu_.refreshed = true; }
+    AppSettings& s = *c.settings;
+    const double now = ImGui::GetTime();
+    auto Msg = [&](const std::string& m, bool err) { pu_.msg = m; pu_.msgErr = err; pu_.msgUntil = now + (err ? 10 : 8); if (err) Log("profiles: %s", m.c_str()); };
+    MachineSig here = CurrentMachine(s, c.display.monitors, c.display.monW, c.display.monH, c.display.spanned);
+
+    // file dialogs (own thread): pick up the result
+    {
+        std::wstring path; int r = pu_.dlg.Poll(path);
+        if (r == 1 && pu_.dlgKind == 1) {
+            std::string nf, err;
+            if (ps->Import(path, &nf, &err)) { pu_.sel = nf; Msg("Imported " + WideToUtf8(path) + " as \"" + nf + "\". Select it and click Load.", false); }
+            else Msg("Import failed: " + err, true);
+        } else if (r == 1 && pu_.dlgKind == 2) {
+            std::wstring w; std::string err;
+            if (ps->Export(pu_.sel, L"", path, &w, &err)) { pu_.lastExport = w; Msg("Exported to " + WideToUtf8(w), false); }
+            else Msg("Export failed: " + err, true);
+        }
+        if (r) pu_.dlgKind = 0;
+    }
+
+    ProfileStatusLine(c);
+    Hint("A profile is one .ini file with all your settings. Save a few to compare set-ups; send one to a friend with \"Export for sharing\" (he imports it or drops it into his profiles folder). Loading lets you choose what to apply.");
+
+    const std::vector<ProfileInfo>& L = ps->List();
+    int selIdx = ps->Find(pu_.sel);
+    const ProfileInfo* sel = selIdx >= 0 ? &L[selIdx] : nullptr;
+    const float availH = ImGui::GetContentRegionAvail().y - 72;   // minus the footer
+    const float panelH = std::min(availH - 110, pu_.mode == ProfUi::List ? 112.0f : (pu_.mode == ProfUi::Load ? 440.0f : 170.0f));
+
+    // ---- the list ----
+    ImGui::BeginChild("##plist", ImVec2(0, std::max(60.0f, availH - panelH - 8)), ImGuiChildFlags_Borders);
+    if (L.empty()) Hint("No profiles yet. Click \"Save current as new\" below. Files dropped into the profiles folder appear here too.");
+    else if (ImGui::BeginTable("##ptab", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_ScrollY)) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch, 2.2f);
+        ImGui::TableSetupColumn("Modified", ImGuiTableColumnFlags_WidthFixed, 150);
+        ImGui::TableSetupColumn("Saved on", ImGuiTableColumnFlags_WidthStretch, 1.6f);
+        ImGui::TableSetupColumn("Notes", ImGuiTableColumnFlags_WidthStretch, 3.0f);
+        ImGui::TableHeadersRow();
+        for (size_t i = 0; i < L.size(); i++) {
+            const ProfileInfo& p = L[i];
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::PushID((int)i);
+            bool isSel = (int)i == selIdx, active = ps->HaveActive() && !_stricmp(s.activeProfile.c_str(), p.file.c_str());
+            char lb[160]; snprintf(lb, sizeof lb, "%s%s", p.name.c_str(), active ? "  (active)" : "");
+            if (!p.valid) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.55f, 0.55f, 1));
+            else if (active) ImGui::PushStyleColor(ImGuiCol_Text, kAccent);
+            if (ImGui::Selectable(lb, isSel, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick)) {
+                if (pu_.mode == ProfUi::List || pu_.mode == ProfUi::Load) { pu_.sel = p.file; if (pu_.mode == ProfUi::Load) pu_.mode = ProfUi::List; }
+                if (p.valid && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) BeginLoad(c, p.file);
+            }
+            if (!p.valid || active) ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\n%s", p.file.c_str(), p.valid ? p.app.c_str() : p.error.c_str());
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(p.modified.c_str());
+            ImGui::TableNextColumn();
+            if (!p.valid) ImGui::TextColored(kBad, "not a profile: %s", p.error.c_str());
+            else if (ProfileSameMachine(here, p.machine)) ImGui::TextUnformatted("this PC");
+            else ImGui::TextColored(kWarn, "other PC%s%s", p.machine.wheel.empty() ? "" : ": ", p.machine.wheel.c_str());
+            ImGui::TableNextColumn(); ImGui::TextWrapped("%s", p.notes.c_str());
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+    ImGui::EndChild();
+
+    // ---- action panel ----
+    ImGui::BeginChild("##ppanel", ImVec2(0, panelH));
+    const bool busy = pu_.dlg.Running();
+    switch (pu_.mode) {
+    case ProfUi::List: {
+        ImGui::BeginDisabled(busy);
+        ImGui::BeginDisabled(!sel || !sel->valid);
+        if (ImGui::Button("Load...", ImVec2(110, 34))) BeginLoad(c, sel->file);
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Save current as new...", ImVec2(0, 34))) {
+            pu_.mode = ProfUi::SaveNew; CopyStr(pu_.name, sizeof pu_.name, ""); CopyStr(pu_.notes, sizeof pu_.notes, "");
+        }
+        ImGui::BeginDisabled(!sel);
+        ImGui::SameLine(); if (ImGui::Button("Overwrite with current...", ImVec2(0, 34))) { pu_.mode = ProfUi::Overwrite; CopyStr(pu_.notes, sizeof pu_.notes, sel->notes); }
+        ImGui::SameLine(); if (ImGui::Button("Rename...", ImVec2(0, 34))) { pu_.mode = ProfUi::Rename; CopyStr(pu_.name, sizeof pu_.name, sel->name); }
+        ImGui::SameLine(); if (ImGui::Button("Duplicate", ImVec2(0, 34))) {
+            std::string nf, err;
+            if (ps->Duplicate(sel->file, &nf, &err)) { pu_.sel = nf; Msg("Duplicated as \"" + nf + "\".", false); } else Msg("Duplicate failed: " + err, true);
+            sel = nullptr;
+        }
+        ImGui::SameLine(); if (sel && ImGui::Button("Delete...", ImVec2(0, 34))) pu_.mode = ProfUi::Delete;
+        ImGui::EndDisabled();
+        // sharing row
+        ImGui::BeginDisabled(!sel || !sel->valid);
+        if (ImGui::Button(c.profileExportDir.empty() ? "Export for sharing (to the Desktop)" : "Export for sharing", ImVec2(0, 34))) {
+            std::wstring w; std::string err;
+            if (ps->Export(sel->file, c.profileExportDir, L"", &w, &err)) { pu_.lastExport = w; Msg("Exported to " + WideToUtf8(w) + "  -  attach this file to an e-mail or chat.", false); }
+            else Msg("Export failed: " + err, true);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Export to...", ImVec2(0, 34))) {
+            std::string stem = sel->file.substr(0, sel->file.size() - 4); for (char& ch : stem) if (ch == ' ') ch = '_';
+            pu_.dlgKind = 2; pu_.dlg.StartSave(L"Export APEXSIM profile", Utf8ToWide("APEXSIM_" + stem + ".ini"));
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Import...", ImVec2(0, 34))) { pu_.dlgKind = 1; pu_.dlg.StartOpen(L"Import an APEXSIM profile (.ini)"); }
+        ImGui::SameLine(); if (ImGui::Button("Open profiles folder", ImVec2(0, 34))) ps->OpenFolder();
+        ImGui::SameLine(); if (ImGui::Button("Refresh", ImVec2(0, 34))) { ps->Refresh(); Msg("Profiles folder rescanned.", false); }
+        ImGui::EndDisabled();
+        if (busy) ImGui::TextColored(kWarn, "Choose a file in the Windows dialog...");
+        else Hint("Folder: %s", WideToUtf8(ps->Dir()).c_str());
+        break;
+    }
+    case ProfUi::SaveNew:
+    case ProfUi::Overwrite:
+    case ProfUi::Rename: {
+        const bool saveNew = pu_.mode == ProfUi::SaveNew, ow = pu_.mode == ProfUi::Overwrite;
+        if (saveNew) ImGui::TextUnformatted("Save the current settings as a new profile");
+        else if (ow) ImGui::Text("Overwrite \"%s\" with the current settings?", sel ? sel->name.c_str() : "?");
+        else ImGui::Text("Rename \"%s\"", sel ? sel->name.c_str() : "?");
+        ImGui::SetNextItemWidth(520);
+        if (!ow) ImGui::InputTextWithHint("Name", "e.g. Bathurst - soft FFB", pu_.name, sizeof pu_.name);
+        if (saveNew || ow) {
+            ImGui::SetNextItemWidth(-90);
+            ImGui::InputTextWithHint("Notes", "what to try / what changed (optional)", pu_.notes, sizeof pu_.notes);
+        }
+        if (ow) Hint("Keeps the name and the created date; unknown keys from a newer APEXSIM in the file are kept.");
+        bool okName = ow || pu_.name[0] != 0;
+        ImGui::BeginDisabled(!okName || (!saveNew && !sel));
+        if (ImGui::Button(saveNew ? "Save" : ow ? "Overwrite" : "Rename", ImVec2(140, 34))) {
+            std::string nf, err;
+            const std::string selFile = sel ? sel->file : std::string();   // the list is rebuilt by every file operation
+            if (saveNew || ow) {
+                std::string nm = saveNew ? std::string(pu_.name) : sel->name;
+                if (ps->Save(nm, pu_.notes, s, here, saveNew ? "" : selFile, &nf, &err)) {
+                    ps->SetActive(s, nf, kProfileAllCats, s); c.settingsChanged = true; pu_.sel = nf;
+                    Msg((saveNew ? "Saved \"" : "Overwrote \"") + nm + "\" (" + nf + "). It is now the active profile.", false);
+                } else Msg("Save failed: " + err, true);
+            } else {
+                if (ps->Rename(selFile, pu_.name, &nf, &err)) {
+                    if (!_stricmp(s.activeProfile.c_str(), selFile.c_str())) { s.activeProfile = nf; c.settingsChanged = true; }
+                    pu_.sel = nf; Msg("Renamed to \"" + std::string(pu_.name) + "\".", false);
+                } else Msg("Rename failed: " + err, true);
+            }
+            pu_.mode = ProfUi::List;
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine(); if (ImGui::Button("Cancel", ImVec2(120, 34))) pu_.mode = ProfUi::List;
+        break;
+    }
+    case ProfUi::Delete: {
+        ImGui::TextColored(kWarn, "Delete \"%s\"?", sel ? sel->name.c_str() : "?");
+        Hint("This deletes %s from the profiles folder. Your current settings are not changed.", sel ? sel->file.c_str() : "");
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.65f, 0.18f, 0.16f, 1));
+        ImGui::BeginDisabled(!sel);
+        if (ImGui::Button("Delete", ImVec2(140, 34))) {
+            std::string err, f = sel->file, nm = sel->name;
+            if (ps->Delete(f, &err)) {
+                if (!_stricmp(s.activeProfile.c_str(), f.c_str())) { ps->ClearActive(s); c.settingsChanged = true; }
+                pu_.sel.clear(); Msg("Deleted \"" + nm + "\".", false);
+            } else Msg("Delete failed: " + err, true);
+            pu_.mode = ProfUi::List;
+        }
+        ImGui::EndDisabled();
+        ImGui::PopStyleColor();
+        ImGui::SameLine(); if (ImGui::Button("Cancel", ImVec2(120, 34))) pu_.mode = ProfUi::List;
+        break;
+    }
+    case ProfUi::Load: {
+        const ProfileInfo& pi = pu_.pendingInfo;
+        ImGui::Text("Load \"%s\"", pi.name.c_str());
+        ImGui::SameLine(); Hint("  modified %s%s%s", pi.modified.c_str(), pi.app.empty() ? "" : "  -  ", pi.app.c_str());
+        if (!pi.notes.empty()) ImGui::TextWrapped("Notes: %s", pi.notes.c_str());
+        if (pu_.foreign) {
+            ImGui::TextColored(kWarn, "Saved on another PC%s%s%s%s.", pi.machine.wheel.empty() ? "" : " with \"", pi.machine.wheel.c_str(), pi.machine.wheel.empty() ? "" : "\"",
+                               pi.machine.screens.empty() ? "" : (", " + pi.machine.screens).c_str());
+            Hint("Your screen geometry and control bindings are kept by default (they belong to your rig). Tick them only if your rig matches.");
+        } else ImGui::TextColored(kGood, "Saved on this PC: everything is applied by default.");
+        if (pu_.rejected > 0) ImGui::TextColored(kWarn, "%d value%s in the file were unreadable or out of range: ignored or clamped to the allowed range.", pu_.rejected, pu_.rejected == 1 ? "" : "s");
+        ImGui::Spacing();
+        ImGui::TextUnformatted("Apply:");
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4, 2));
+        if (ImGui::BeginTable("##pcats", 2, ImGuiTableFlags_SizingFixedFit)) {
+            ImGui::TableSetupColumn("c", ImGuiTableColumnFlags_WidthFixed, 250);
+            ImGui::TableSetupColumn("d", ImGuiTableColumnFlags_WidthStretch);
+            for (int i = 0; i < PC_Count; i++) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn(); ImGui::Checkbox(ProfileCatName(i), &pu_.cats[i]);
+                ImGui::TableNextColumn(); ImGui::AlignTextToFramePadding();
+                ImGui::TextColored(ImVec4(0.55f, 0.6f, 0.66f, 1), "%s", ProfileCatDesc(i));
+            }
+            ImGui::EndTable();
+        }
+        ImGui::PopStyleVar();
+        ImGui::BeginDisabled(!pu_.cats[PC_Ffb]);
+        ImGui::Checkbox("Keep my own force-feedback strength (gain, torque reference, output limit)", &pu_.keepStrength);
+        ImGui::EndDisabled();
+        if (pu_.cats[PC_Ffb] && !pu_.keepStrength && pu_.foreign && _stricmp(pi.machine.wheel.c_str(), here.wheel.c_str()) != 0)
+            ImGui::TextColored(kWarn, "Strength tuned on a different wheel: hold the rim when you start driving.");
+        int mask = 0; for (int i = 0; i < PC_Count; i++) if (pu_.cats[i]) mask |= 1 << i;
+        ImGui::BeginDisabled(mask == 0);
+        if (ImGui::Button("Apply", ImVec2(140, 34))) {
+            ProfileApply(s, pu_.pending, mask, pu_.keepStrength);
+            ps->SetActive(s, pi.file, mask | (pu_.keepStrength ? kProfileKeepStrengthBit : 0), pu_.pending);
+            c.settingsChanged = true;
+            if (mask & ((1 << PC_Graphics) | (1 << PC_Display))) c.qualityChanged = true;
+            sizeInit_ = false;   // the Display page's diagonal helper follows the new screen size
+            std::string what; for (int i = 0; i < PC_Count; i++) if (mask & (1 << i)) { if (!what.empty()) what += ", "; what += ProfileCatName(i); }
+            Msg("Loaded \"" + pi.name + "\": " + what + ". Applied live (no restart needed).", false);
+            Log("profiles: loaded %s (cats 0x%x, keep strength %d, %d values clamped)", pi.file.c_str(), mask, (int)pu_.keepStrength, pu_.rejected);
+            pu_.mode = ProfUi::List;
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine(); if (ImGui::Button("Cancel", ImVec2(120, 34))) pu_.mode = ProfUi::List;
+        ImGui::SameLine(); if (ImGui::Button("All")) for (bool& b : pu_.cats) b = true;
+        ImGui::SameLine(); if (ImGui::Button("None")) for (bool& b : pu_.cats) b = false;
+        ImGui::SameLine(); if (ImGui::Button("Defaults")) { int m = ProfileDefaultCats(here, pi.machine, &pu_.keepStrength); for (int i = 0; i < PC_Count; i++) pu_.cats[i] = (m >> i) & 1; }
+        break;
+    }
+    }
+    ImGui::EndChild();
+
+    // ---- footer ----
+    ImGui::Separator();
+    if (BigButton("Back", 160, 38)) { pu_.mode = ProfUi::List; screen_ = profBack_; }
+    if (!pu_.msg.empty() && now < pu_.msgUntil) {
+        if (!pu_.lastExport.empty() && !pu_.msgErr) {
+            ImGui::SameLine(); if (ImGui::Button("Show in Explorer", ImVec2(0, 38))) ProfileStore::ShowInExplorer(pu_.lastExport);
+        }
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Text, pu_.msgErr ? kBad : kGood);
+        ImGui::TextWrapped("%s", pu_.msg.c_str());
+        ImGui::PopStyleColor();
+    }
+    ImGui::End();
+}
+
+void Menu::ProfilesScript(MenuContext& c, int step) {
+    if (!c.profiles) return;
+    Open(Screen::Main); Open(Screen::Profiles);
+    c.profiles->Refresh(); pu_.refreshed = true;
+    const auto& L = c.profiles->List();
+    auto pick = [&](const char* contains) { for (auto& p : L) if (p.name.find(contains) != std::string::npos) return p.file; return L.empty() ? std::string() : L[0].file; };
+    pu_.msg.clear(); pu_.lastExport.clear();
+    switch (step) {
+        case 0: pu_.sel = pick("Soft"); break;
+        case 1: pu_.sel = pick("Carl"); BeginLoad(c, pu_.sel); break;
+        case 2: pu_.mode = ProfUi::SaveNew; CopyStr(pu_.name, sizeof pu_.name, "Bathurst - heavier FFB"); CopyStr(pu_.notes, sizeof pu_.notes, "gain 0.5, more kerbs: try at the Chase"); break;
+        case 3: pu_.sel = pick("Soft"); pu_.mode = ProfUi::Delete; break;
+        case 4: {
+            pu_.sel = pick("baseline");
+            std::wstring w; std::string err;
+            if (c.profiles->Export(pu_.sel, c.profileExportDir, L"", &w, &err)) { pu_.lastExport = w; pu_.msg = "Exported to " + WideToUtf8(w) + "  -  attach this file to an e-mail or chat."; pu_.msgErr = false; }
+            else { pu_.msg = "Export failed: " + err; pu_.msgErr = true; }
+            pu_.msgUntil = ImGui::GetTime() + 60;
+            break;
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -626,7 +931,9 @@ void Menu::DrawSettings(MenuContext& c, const SimStatus& st) {
     ImGui::Separator();
     if (BigButton("Back", 160, 38)) screen_ = back_ == Screen::None ? Screen::None : Screen::Main;
     ImGui::SameLine(); if (ImGui::Button("Save now", ImVec2(130, 38))) s.Save();
-    ImGui::SameLine(); Hint("Saved automatically when you quit (apexsim.ini next to the program).");
+    ImGui::SameLine(); if (ImGui::Button("Profiles...", ImVec2(130, 38))) Open(Screen::Profiles);
+    ImGui::SameLine();
+    ImGui::BeginGroup(); Hint("Saved automatically when you quit (apexsim.ini next to the program)."); ProfileStatusLine(c); ImGui::EndGroup();
     ImGui::End();
 }
 
