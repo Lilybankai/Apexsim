@@ -4,6 +4,7 @@
 #include "trackside.h"
 #include "cockpit.h"
 #include "car_model.h"
+#include "particles.h"
 #include "../track/track.h"
 #include "../physics/car_params.h"
 #include "../sim/sim.h"
@@ -36,5 +37,6 @@ private:
     Trackside trackside_;
     Cockpit cockpit_;
     CarModel model_;
+    Particles particles_;   // wheel dust, tyre smoke, edge dust, floating particulates
     bool useModel_ = true;
 };

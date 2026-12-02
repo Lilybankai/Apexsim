@@ -27,6 +27,7 @@ void Scene::Build(Renderer& r, const Track& t, const CarParams& cp) {
     BuildTerrain(r, t);
     BuildWalls(r, t);
     trackside_.Build(r, t);
+    particles_.Init(&t);
     if (!useModel_ || !model_.Build(r, cp)) cockpit_.Build(r, cp);
 }
 
@@ -282,6 +283,13 @@ void Scene::BuildWalls(Renderer& r, const Track& t) {
         if (!joinedNext) m.Quad(MkV(P(B0, bb), d, 0, -0.4), MkV(P(B0, tb), d, 0, w.h), MkV(P(B1, tb), d, 0.28, w.h), MkV(P(B1, bb), d, 0.28, -0.4));
         if (w.fence > 0) {
             AddBox(posts, BoxXf(P(a, ta + w.fence * 0.5), std::atan2(d.x, d.z)), {0.035f, (float)w.fence * 0.5f, 0.035f}, postCol);
+            // intermediate catch-fence posts every 3.2 m (real fences): close, regular verticals stream past at
+            // speed, one of the strongest speed cues on the side screens
+            for (double uu = std::ceil((acc + 0.4) / 3.2) * 3.2; uu < acc + L - 0.4; uu += 3.2) {
+                const double f = (uu - acc) / L;
+                const V3 pp = a + (b - a) * f; const double ty = ta + (tb - ta) * f;
+                AddBox(posts, BoxXf(P(pp, ty + w.fence * 0.5), std::atan2(d.x, d.z)), {0.024f, (float)w.fence * 0.5f, 0.024f}, postCol);
+            }
             // mesh panel (one quad: the wire pattern is analytic in the shader), top cable
             f.Quad(MkV(P(a, ta), nrm, u0, 0), MkV(P(a, ta + w.fence), nrm, u0, w.fence), MkV(P(b, tb + w.fence), nrm, u1, w.fence), MkV(P(b, tb), nrm, u1, 0));
             AddTube(posts, P(a, ta + w.fence - 0.02), P(b, tb + w.fence - 0.02), 0.006, 4, postCol);
@@ -316,4 +324,5 @@ void Scene::Draw(Renderer& r, const RenderState& s, const CarParams& cp, const S
     trackside_.Draw(r);
     if (model_.Loaded()) model_.Draw(r, s, cp, st);
     else cockpit_.Draw(r, s, cp, st);
+    particles_.Update(r, s, cp, st);
 }

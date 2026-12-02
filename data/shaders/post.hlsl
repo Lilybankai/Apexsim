@@ -14,6 +14,69 @@ FSOut VSFull(uint id : SV_VertexID) {
 
 Texture2D srcTex : register(t0);
 Texture2D bloomTex : register(t1);
+Texture2DMS<float> depthMS : register(t2);   // main view depth (reversed Z, 0 = sky), sample 0
+Texture2D shaftTex : register(t3);           // radially blurred sun shafts (quarter res)
+
+// post effects (renderer.cpp CbFx)
+cbuffer Fx : register(b4) {
+    row_major float4x4 prevVP[3];   // per main view: view-projection with the eye moved back by its travel over the shutter
+    row_major float4x4 worldToCar;
+    float4 rect[3];                 // main view viewport in HDR pixels (x, y, w, h)
+    float4 sunNdc[3];               // sun position in NDC (xy), visibility (z), motion blur weight (w)
+    float4 fx;                      // x motion blur taps (0 = off), y strength, z sun shaft strength, w film grain
+    float4 fx2;                     // x view count, y/z HDR target size, w reversed-Z depth of the 2.2 m "near" limit
+};
+
+int ViewOf(float2 px) {
+    int n = (int)(fx2.x + 0.5);
+    for (int v = 0; v < n; v++) if (px.x < rect[v].x + rect[v].z) return v;
+    return max(n - 1, 0);
+}
+float2 NdcOf(float2 px, int v) {
+    float2 t = (px - rect[v].xy) / rect[v].zw;
+    return float2(t.x * 2 - 1, 1 - t.y * 2);
+}
+float2 PxOf(float2 ndc, int v) { return rect[v].xy + float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * rect[v].zw; }
+
+// ---- sun shafts: quarter-res mask of the sky near the sun (depth = far), then a radial blur toward the sun ----
+float4 PSShaftMask(FSOut i) : SV_Target {
+    float2 px = i.uv * fx2.yz;                        // HDR pixel (the frame covers [0, res scale])
+    int v = ViewOf(px);
+    float sky = 0; float3 c = 0;
+    [unroll] for (int k = 0; k < 4; k++) {           // 2x2 depth taps over the 4x4 footprint
+        float2 o = float2(k & 1, k >> 1) * 2 - 0.5;
+        int2 p = int2(px + o);
+        if (depthMS.Load(p, 0) <= 0) sky += 0.25;
+    }
+    if (sky <= 0) return 0;
+    c = srcTex.SampleLevel(sClamp, i.uv, 0).rgb;
+    float2 ndc = NdcOf(px, v);
+    float4 h = mul(float4(ndc, 0.5, 1), views[v].invViewProj);
+    float3 dir = normalize(h.xyz / h.w - views[v].eye.xyz);
+    float w = exp((dot(dir, sunDir.xyz) - 1) * 22);   // ~17 deg around the sun
+    float lum = dot(c, float3(0.2126, 0.7152, 0.0722));
+    float cap = dot(sunColor.rgb, 0.333) * 0.6;       // the sun disk is ~1000x the sky: cap it
+    c *= min(1, cap / max(lum, 1e-4));
+    return float4(c * w * sky, 1);
+}
+float4 PSShaftBlur(FSOut i) : SV_Target {
+    float2 px = i.uv * fx2.yz;
+    int v = ViewOf(px);
+    float vis = sunNdc[v].z;
+    if (vis <= 0) return 0;
+    float2 sunUV = PxOf(sunNdc[v].xy, v) / fx2.yz;
+    float2 lo = rect[v].xy / fx2.yz, hi = (rect[v].xy + rect[v].zw) / fx2.yz - postA.xy;
+    const int N = 16;   // jittered per pixel: the bilinear mask + the tonemap's bloom hide the banding
+    float2 step = (sunUV - i.uv) * (0.9 / N);
+    float jit = IGN(i.pos.xy);
+    float3 acc = 0; float wt = 1, ws = 0;
+    float2 uv = i.uv + step * jit;
+    [loop] for (int k = 0; k < N; k++) {
+        acc += srcTex.SampleLevel(sClamp, clamp(uv, lo, hi), 0).rgb * wt;
+        ws += wt; wt *= 0.93; uv += step;
+    }
+    return float4(acc / ws * vis, 1);
+}
 
 float3 Down13(float2 uv, float2 ts, bool karis) {
     float3 a = srcTex.SampleLevel(sClamp, uv + ts * float2(-2, -2), 0).rgb, b = srcTex.SampleLevel(sClamp, uv + ts * float2(0, -2), 0).rgb;
@@ -66,8 +129,47 @@ float3 AgxEotf(float3 v) {
     return pow(saturate(v), 2.2);
 }
 
-float4 PSTone(FSOut i) : SV_Target {
-    float3 c = srcTex.SampleLevel(sClamp, i.uv * postA.zw, 0).rgb;
+// Translational motion blur (speed): the world pixel's screen motion while the eye travels over the shutter time
+// (rotation excluded), sampled along that vector. The car (inside its box in car space) stays sharp, and taps
+// that land on near geometry (< 2.2 m: cockpit, pillars) are skipped so the cabin never smears into the view.
+float3 MotionBlur(float2 uvH, float3 c, float2 svpos) {
+    float2 px = uvH * fx2.yz;
+    int v = ViewOf(px);
+    float z = depthMS.Load(int2(px), 0);
+    if (z <= 0 || z > fx2.w) return c;                 // sky (no parallax) / near cockpit
+    float2 ndc = NdcOf(px, v);
+    float4 h = mul(float4(ndc, z, 1), views[v].invViewProj);
+    float3 wp = h.xyz / h.w;
+    float3 lc = mul(float4(wp, 1), worldToCar).xyz;
+    if (abs(lc.x) < 1.15 && lc.y < 1.0 && abs(lc.z) < 2.6) return c;   // the car itself (bonnet, mirrors)
+    float4 pc = mul(float4(wp, 1), prevVP[v]);
+    if (pc.w <= 1e-4) return c;
+    float2 d = (px - PxOf(pc.xy / pc.w, v)) * fx.y * sunNdc[v].w;
+    float len = length(d);
+    float maxL = rect[v].w * 0.03;                     // cap: 3 % of the screen height
+    if (len > maxL) { d *= maxL / len; len = maxL; }
+    if (len < 0.75) return c;
+    int n = (int)fx.x;
+    float jit = IGN(svpos) - 0.5;
+    float2 lo = rect[v].xy + 0.5, hi = rect[v].xy + rect[v].zw - 0.5;
+    float3 acc = c; float ws = 1;
+    [loop] for (int k = 0; k < n; k++) {
+        float t = ((k + 0.5 + jit) / n - 0.5);
+        float2 sp = clamp(px + d * t, lo, hi);
+        float zs = depthMS.Load(int2(sp), 0);
+        if (zs > fx2.w) continue;                      // cockpit: no bleeding
+        acc += srcTex.SampleLevel(sClamp, sp / fx2.yz, 0).rgb; ws += 1;
+    }
+    return acc / ws;
+}
+
+float4 Tone(FSOut i, uniform bool fxOn) {
+    float2 uvH = i.uv * postA.zw;
+    float3 c = srcTex.SampleLevel(sClamp, uvH, 0).rgb;
+    if (fxOn) {
+        [branch] if (fx.x > 0.5 && sunNdc[ViewOf(uvH * fx2.yz)].w > 0) c = MotionBlur(uvH, c, i.pos.xy);
+        if (fx.z > 0) c += shaftTex.SampleLevel(sClamp, uvH, 0).rgb * fx.z;
+    }
     if (postB.w > 0.5) c = lerp(c, bloomTex.SampleLevel(sClamp, i.uv, 0).rgb, grade.w);
     c *= misc.x * 0.56 * wbal.rgb;
     float3 v = Agx(c);
@@ -89,5 +191,13 @@ float4 PSTone(FSOut i) : SV_Target {
     // dither in gamma space against banding in the sky
     float n = IGN(i.pos.xy + postB.x * 5.588) - 0.5;
     float3 g = pow(saturate(lin), 1 / 2.2) + n / 255.0;
+    if (fxOn && fx.w > 0) {   // film grain: fine, per frame, strongest in the mid-tones (none in the blacks / highlights)
+        float gl = dot(g, float3(0.2126, 0.7152, 0.0722));
+        float gn = Hash(i.pos.xy * 0.731 + frac(postB.x * 0.6180339) * 117.0) + Hash(i.pos.yx * 1.37 + frac(postB.x * 0.381966) * 71.0) - 1;
+        g += gn * fx.w * saturate(gl * 4) * saturate((1 - gl) * 3);
+    }
     return float4(pow(saturate(g), 2.2), 1);
 }
+// two variants: without the effects (Low) the tone pass stays the lean original shader
+float4 PSTone(FSOut i) : SV_Target { return Tone(i, false); }
+float4 PSToneFx(FSOut i) : SV_Target { return Tone(i, true); }

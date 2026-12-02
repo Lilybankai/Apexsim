@@ -32,6 +32,7 @@ cbuffer Frame : register(b0) {
     float4 grade;         // x saturation, y contrast, z vignette, w bloom strength
     float4 wbal;          // rgb white balance
     float4 eyeMain;       // xyz main eye, w grass draw distance
+    float4 mirrorPlane3;  // interior mirror: re-aimed glass plane (xyz normal, w = dot(n, p)); 0 = off
 };
 cbuffer ViewCB : register(b1) { ViewData views[MAX_VIEWS]; };
 cbuffer Obj : register(b2) {

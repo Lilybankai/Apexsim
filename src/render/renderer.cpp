@@ -18,10 +18,17 @@ struct CbFrame {
     M4 cockpitVP; F4 cockpitInfo;
     M4 mirrorVP[4]; F4 mirrorInfo;
     F4 groundAlbedo, wind, grade, wb, eyeMain;
+    F4 mirrorPlane3;      // interior mirror: re-aimed glass plane (xyz normal, w = n.p; 0 = off)
 };
 static const int kMaxViews = 8;
 using CbObj = Renderer::CbObjGpu;
 struct CbPost { F4 a, b; };
+// post effects (must match cbuffer Fx in post.hlsl): per main view the translated "shutter-open" view-projection
+// (motion blur), its viewport in HDR pixels, the sun position in NDC (sun shafts) + blur weight
+struct CbFx { M4 prevVP[3]; M4 worldToCar; F4 rect[3]; F4 sun[3]; F4 fx, fx2; };
+static const double kShutter = 1.0 / 100.0;   // motion blur exposure (s); particles.cpp streaks use the same
+// APEXSIM_FXDBG (profiling, A/B): bits 1 no motion blur, 2 no sun shafts, 4 no particles
+static const int kFxDbg = [] { const char* e = std::getenv("APEXSIM_FXDBG"); return e ? std::atoi(e) : 0; }();
 
 static const char* kMatNames[] = {"asphalt", "concrete", "grass", "dirt", "gravel", "rock", "bark", "leaves", "fabric"};
 static const int kMatCount = 9, kMatSlot0 = 10;
@@ -109,17 +116,20 @@ Quality Quality::Preset(int p) {
             q.msaa = 2; q.shadowRes = 1024; q.cascades = 2; q.shadowDist = 110; q.pcfTaps = 4; q.pcss = false;
             q.cockpitShadowRes = 1024; q.mirrorW = 320; q.mirrorH = 112; q.mirrorEvery = 2; q.mirrorDist = 180;
             q.vegDensity = 0.45f; q.vegDist = 900; q.grassDist = 0; q.aniso = 4; q.bloom = true; q.cloudShadows = false; q.cheapRoad = true; q.interiorMirror = false;
-            q.vegLod0 = 18; q.vegLod1 = 60; q.vegImp = 120; break;
+            q.vegLod0 = 18; q.vegLod1 = 60; q.vegImp = 120;
+            q.particleMax = 600; q.motes = 0; q.motionBlur = 0; q.sunShafts = false; q.grain = 0; break;
         case 1: // Medium
             q.msaa = 4; q.shadowRes = 2048; q.cascades = 3; q.shadowDist = 160; q.pcfTaps = 8; q.pcss = false;
             q.cockpitShadowRes = 1024; q.mirrorW = 400; q.mirrorH = 140; q.mirrorEvery = 1; q.mirrorDist = 250;
             q.vegDensity = 0.7f; q.vegDist = 1200; q.grassDist = 30; q.aniso = 8;
-            q.vegLod0 = 24; q.vegLod1 = 80; q.vegImp = 160; break;
+            q.vegLod0 = 24; q.vegLod1 = 80; q.vegImp = 160;
+            q.particleMax = 1500; q.motes = 350; q.motionBlur = 6; q.sunShafts = true; break;
         case 3: // Ultra
             q.msaa = 4; q.shadowRes = 3072; q.cascades = 4; q.shadowDist = 260; q.pcfTaps = 16; q.pcss = true;
             q.cockpitShadowRes = 2048; q.mirrorW = 576; q.mirrorH = 200; q.mirrorEvery = 1; q.mirrorDist = 400;
             q.vegDensity = 1.0f; q.vegDist = 1800; q.grassDist = 60; q.aniso = 8;
-            q.vegLod0 = 36; q.vegLod1 = 120; q.vegImp = 240; break;
+            q.vegLod0 = 36; q.vegLod1 = 120; q.vegImp = 240;
+            q.particleMax = 4000; q.motes = 1000; q.motionBlur = 12; break;
         default: // High
             q.preset = 2; break;
     }
@@ -162,6 +172,7 @@ bool Renderer::Init(HWND hwnd, const Quality& q, int offW, int offH) {
     bd.ByteWidth = sizeof(ViewGpu) * kMaxViews; dev_->CreateBuffer(&bd, nullptr, &cbView_);
     bd.ByteWidth = sizeof(CbObj); dev_->CreateBuffer(&bd, nullptr, &cbObj_);
     bd.ByteWidth = sizeof(CbPost); dev_->CreateBuffer(&bd, nullptr, &cbPost_);
+    bd.ByteWidth = (sizeof(CbFx) + 15) / 16 * 16; dev_->CreateBuffer(&bd, nullptr, &cbFx_);
     {   // per-draw constants ring (D3D11.1 constant buffer offsets + NO_OVERWRITE maps): one Map per pass instead of per draw
         D3D11_FEATURE_DATA_D3D11_OPTIONS o{};
         if (SUCCEEDED(dev_->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &o, sizeof o)) && o.ConstantBufferOffsetting && o.MapNoOverwriteOnDynamicConstantBuffer &&
@@ -316,6 +327,9 @@ bool Renderer::ReloadShaders() {
         {"sky.hlsl", "PSSkyLut", "ps_5_0", false}, {"sky.hlsl", "PSIrradiance", "ps_5_0", false},
         {"post.hlsl", "VSFull", "vs_5_0", false}, {"post.hlsl", "PSDownFirst", "ps_5_0", false}, {"post.hlsl", "PSDown", "ps_5_0", false},
         {"post.hlsl", "PSUp", "ps_5_0", false}, {"post.hlsl", "PSTone", "ps_5_0", false},
+        {"particles.hlsl", "VSParticle", "vs_5_0", false}, {"particles.hlsl", "VSParticle", "vs_5_0", true}, {"particles.hlsl", "PSParticle", "ps_5_0", false},
+        {"post.hlsl", "PSShaftMask", "ps_5_0", false}, {"post.hlsl", "PSShaftBlur", "ps_5_0", false},
+        {"post.hlsl", "PSToneFx", "ps_5_0", false},
     };
     bool ok = true;
     for (auto& j : jobs) {
@@ -332,6 +346,10 @@ bool Renderer::ReloadShaders() {
     VS(jobs[3], &vsShadow_[0]); VS(jobs[4], &vsShadow_[1]); PS(jobs[5], &psShadowAlpha_);
     VS(jobs[6], &vsSky_[0]); VS(jobs[7], &vsSky_[1]); PS(jobs[8], &psSky_); PS(jobs[9], &psSkyLut_); PS(jobs[10], &psIrr_);
     VS(jobs[11], &vsFull_); PS(jobs[12], &psDownFirst_); PS(jobs[13], &psDown_); PS(jobs[14], &psUp_); PS(jobs[15], &psTone_);
+    for (int i = 0; i < 2; i++) SAFE_RELEASE(vsPart_[i]);
+    SAFE_RELEASE(psPart_); SAFE_RELEASE(psShaftMask_); SAFE_RELEASE(psShaftBlur_); SAFE_RELEASE(psToneFx_);
+    VS(jobs[16], &vsPart_[0]); VS(jobs[17], &vsPart_[1]); PS(jobs[18], &psPart_); PS(jobs[19], &psShaftMask_); PS(jobs[20], &psShaftBlur_);
+    PS(jobs[21], &psToneFx_);
     D3D11_INPUT_ELEMENT_DESC il[] = {
         {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
@@ -373,9 +391,25 @@ bool Renderer::CreateTargets() {
         dev_->CreateTexture2D(&td, nullptr, &hdr_);
     } else { hdr_ = hdrMs_; hdr_->AddRef(); }
     dev_->CreateShaderResourceView(hdr_, nullptr, &hdrSrv_);
-    td.Format = DXGI_FORMAT_D32_FLOAT; td.SampleDesc.Count = msaa_; td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    // depth is also read by the post passes (motion blur, sun shaft mask): typeless with a float SRV
+    td.Format = DXGI_FORMAT_R32_TYPELESS; td.SampleDesc.Count = msaa_; td.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
     dev_->CreateTexture2D(&td, nullptr, &depth_);
-    dev_->CreateDepthStencilView(depth_, nullptr, &dsv_);
+    {
+        D3D11_DEPTH_STENCIL_VIEW_DESC dv{}; dv.Format = DXGI_FORMAT_D32_FLOAT;
+        dv.ViewDimension = msaa_ > 1 ? D3D11_DSV_DIMENSION_TEXTURE2DMS : D3D11_DSV_DIMENSION_TEXTURE2D;
+        dev_->CreateDepthStencilView(depth_, &dv, &dsv_);
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv{}; sv.Format = DXGI_FORMAT_R32_FLOAT;
+        sv.ViewDimension = msaa_ > 1 ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D; sv.Texture2D.MipLevels = 1;
+        if (msaa_ > 1) dev_->CreateShaderResourceView(depth_, &sv, &depthSrv_);   // the post shaders read Texture2DMS
+    }
+    // sun shafts: quarter resolution mask + radial blur
+    shaftW_ = std::max(1, w_ / 4); shaftH_ = std::max(1, h_ / 4);
+    for (int i = 0; i < 2; i++) {
+        D3D11_TEXTURE2D_DESC sd{}; sd.Width = shaftW_; sd.Height = shaftH_; sd.MipLevels = 1; sd.ArraySize = 1; sd.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+        sd.SampleDesc.Count = 1; sd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        dev_->CreateTexture2D(&sd, nullptr, &shaftTex_[i]); dev_->CreateRenderTargetView(shaftTex_[i], nullptr, &shaftRtv_[i]);
+        dev_->CreateShaderResourceView(shaftTex_[i], nullptr, &shaftSrv_[i]);
+    }
     // bloom chain
     int bw = w_, bh = h_;
     for (int i = 0; i < kBloom; i++) {
@@ -395,7 +429,8 @@ bool Renderer::CreateTargets() {
 
 void Renderer::ReleaseTargets() {
     SAFE_RELEASE(bbRtv_); SAFE_RELEASE(bbRtvSrgb_); SAFE_RELEASE(offTex_); SAFE_RELEASE(hdrMsRtv_); SAFE_RELEASE(hdrMs_);
-    SAFE_RELEASE(hdrSrv_); SAFE_RELEASE(hdr_); SAFE_RELEASE(dsv_); SAFE_RELEASE(depth_);
+    SAFE_RELEASE(hdrSrv_); SAFE_RELEASE(hdr_); SAFE_RELEASE(dsv_); SAFE_RELEASE(depthSrv_); SAFE_RELEASE(depth_);
+    for (int i = 0; i < 2; i++) { SAFE_RELEASE(shaftTex_[i]); SAFE_RELEASE(shaftRtv_[i]); SAFE_RELEASE(shaftSrv_[i]); }
     for (int i = 0; i < kBloom; i++) { SAFE_RELEASE(bloomTex_[i]); SAFE_RELEASE(bloomRtv_[i]); SAFE_RELEASE(bloomSrv_[i]); }
     for (int i = 0; i < kEye; i++) { SAFE_RELEASE(eyeStage_[i]); eyeBusy_[i] = false; }
 }
@@ -478,6 +513,9 @@ void Renderer::Shutdown() {
     SAFE_RELEASE(psLit_); SAFE_RELEASE(layout_); SAFE_RELEASE(psShadowAlpha_); SAFE_RELEASE(psSky_); SAFE_RELEASE(psSkyLut_); SAFE_RELEASE(psIrr_);
     SAFE_RELEASE(vsFull_); SAFE_RELEASE(psDownFirst_); SAFE_RELEASE(psDown_); SAFE_RELEASE(psUp_); SAFE_RELEASE(psTone_);
     SAFE_RELEASE(cbFrame_); SAFE_RELEASE(cbView_); SAFE_RELEASE(cbObj_); SAFE_RELEASE(cbPost_); SAFE_RELEASE(cbRing_); SAFE_RELEASE(ctx1_);
+    SAFE_RELEASE(cbFx_); SAFE_RELEASE(partBuf_); SAFE_RELEASE(partSrv_); partCap_ = 0;
+    for (int i = 0; i < 2; i++) SAFE_RELEASE(vsPart_[i]);
+    SAFE_RELEASE(psPart_); SAFE_RELEASE(psShaftMask_); SAFE_RELEASE(psShaftBlur_); SAFE_RELEASE(psToneFx_);
     SAFE_RELEASE(rs_); SAFE_RELEASE(rsShadow_); SAFE_RELEASE(rsNoMs_);
     SAFE_RELEASE(dsLess_); SAFE_RELEASE(dsOff_); SAFE_RELEASE(dsSky_); SAFE_RELEASE(dsNoWrite_); SAFE_RELEASE(dsShadow_);
     SAFE_RELEASE(sampWrap_); SAFE_RELEASE(sampClamp_); SAFE_RELEASE(sampCmp_); SAFE_RELEASE(sampPoint_); SAFE_RELEASE(sampSky_); SAFE_RELEASE(sampAniClamp_);
@@ -588,7 +626,7 @@ int Renderer::CreateTexture(int w, int h, const uint32_t* rgba, bool srgb, bool 
 
 int Renderer::LoadTexture(const std::string& path) { return AddTexture(LoadDDS(dev_, path)); }
 
-void Renderer::Begin(const FrameParams& fp) { fp_ = fp; items_.clear(); pendingInst_.clear(); }
+void Renderer::Begin(const FrameParams& fp) { fp_ = fp; items_.clear(); pendingInst_.clear(); partCpu_.clear(); }
 
 void Renderer::Draw(int mesh, const M4& world, const Material& mat, uint32_t flags) {
     if (mesh < 0 || mesh >= (int)meshes_.size() || !meshes_[mesh].vb) return;
@@ -761,6 +799,7 @@ void Renderer::SetupMirrors(Pass& p, bool drawMain, bool drawInterior) {
     p.kind = PASS_MIRROR;
     V3 eye = fp_.views[0].eye;
     p.interiorView = -1;
+    mirrorPlane3_ = {0, 0, 0, 0};
     for (int k = 0; k < kMirrorSlots; k++) {
         mirrorOn_[k] = false;
         const MirrorDef& m = fp_.mirrors[k];
@@ -789,9 +828,17 @@ void Renderer::SetupMirrors(Pass& p, bool drawMain, bool drawInterior) {
         double l = 1e9, rr = -1e9, b = 1e9, t = -1e9;
         for (auto& c : cs) { double x = Dot(c - e2, r), y = Dot(c - e2, u); l = std::min(l, x); rr = std::max(rr, x); b = std::min(b, y); t = std::max(t, y); }
         double cv = std::max(1.0, m.convex), cx = (l + rr) * 0.5, cy = (b + t) * 0.5;
-        l = cx + (l - cx) * cv; rr = cx + (rr - cx) * cv; b = cy + (b - cy) * cv; t = cy + (t - cy) * cv;
+        // interior mirror: the glass is drawn unrotated in its housing and the shader intersects the view ray with
+        // the re-aimed plane, which lands a little outside the re-aimed rectangle near the ends: 30 % margin
+        const double margin = k == 3 ? 1.3 : 1.0;
+        l = cx + (l - cx) * cv * margin; rr = cx + (rr - cx) * cv * margin; b = cy + (b - cy) * cv * margin; t = cy + (t - cy) * cv * margin;
+        if (k == 3) mirrorPlane3_ = ToF4(n, Dot(n, m.bl));
         mirrorConvex_[k] = (float)cv;
-        double nearP = d * 0.995, k2 = nearP / d;
+        // Near plane at the glass. The interior mirror's glass is re-aimed (~19 deg) inside a housing that stays put,
+        // so part of the housing ends up on the reflected side of the glass plane and filled half the view with a
+        // black slab. Nothing sits in the first ~15 cm behind an interior mirror (the air in front of the driver's
+        // face), so its near plane is pushed that far into the cabin: the housing and the headliner around it clip.
+        double nearP = k == 3 ? d + 0.15 : d * 0.995, k2 = nearP / d;
         M4 vp = BasisView(e2, r, u, f) * ProjOffCenterRevInf(l * k2, rr * k2, b * k2, t * k2, nearP);
         mirrorVP_[k] = vp; mirrorOn_[k] = true;
         if (k == 3 ? !drawInterior : !drawMain) continue;
@@ -1042,6 +1089,7 @@ void Renderer::End() {
     f.grade = {1.0f, 1.0f, 0.18f, q_.bloom ? 0.045f : 0.0f};
     f.wb = {1.0f + 0.06f * wb, 1.0f, 1.0f - 0.08f * wb, 0};
     f.eyeMain = ToF4(v0.eye, q_.grassDist);
+    f.mirrorPlane3 = mirrorOn_[3] ? mirrorPlane3_ : F4{0, 0, 0, 0};
     Upload(ctx_, cbFrame_, &f);
 
     ID3D11Buffer* cbs[4] = {cbFrame_, cbView_, cbObj_, cbPost_};
@@ -1104,6 +1152,8 @@ void Renderer::End() {
         ctx_->OMSetRenderTargets(1, &mirRtv_, mirDsv_);
         RenderPass(mir);
         drawSky(mir);
+        ctx_->RSSetState(rsNoMs_);
+        DrawParticles(mir);   // dust and smoke behind the car are mostly seen in the mirrors
         ctx_->OMSetRenderTargets(0, nullptr, nullptr);
     }
     ctx_->PSSetShaderResources(5, 1, &mirSrv_);
@@ -1155,6 +1205,7 @@ void Renderer::End() {
         items_ = opaque; RenderPass(main);
         ctx_->RSSetState(rs_);
         drawSky(main);
+        DrawParticles(main);   // after the opaque world + sky, before the blended glass / fences
         if (!blend.empty()) { items_ = blend; RenderPass(main); }
         items_ = all;
     }
@@ -1170,6 +1221,56 @@ void Renderer::End() {
     UpdateTimers();
 }
 
+// Particles: one instanced draw (6 vertices per particle and view), premultiplied blend, depth test without writes.
+void Renderer::DrawParticles(Pass& p) {
+    const int n = (int)(partCpu_.size() / 12);
+    if (n <= 0 || !psPart_ || p.views.empty() || (kFxDbg & 4)) return;
+    const bool mv = multiView_ && !forceMultiPass_;
+    if (!vsPart_[mv ? 1 : 0]) return;
+    if (n > partCap_) {   // grow the dynamic buffer (3 float4 per particle)
+        SAFE_RELEASE(partBuf_); SAFE_RELEASE(partSrv_);
+        partCap_ = std::max(n, 1024) * 3 / 2;
+        D3D11_BUFFER_DESC bd{}; bd.Usage = D3D11_USAGE_DYNAMIC; bd.BindFlags = D3D11_BIND_SHADER_RESOURCE; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        bd.ByteWidth = (UINT)(partCap_ * 48);
+        if (FAILED(dev_->CreateBuffer(&bd, nullptr, &partBuf_))) { partCap_ = 0; return; }
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv{}; sv.Format = DXGI_FORMAT_R32G32B32A32_FLOAT; sv.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+        sv.Buffer.NumElements = (UINT)partCap_ * 3;
+        dev_->CreateShaderResourceView(partBuf_, &sv, &partSrv_);
+    }
+    D3D11_MAPPED_SUBRESOURCE ms;
+    if (FAILED(ctx_->Map(partBuf_, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) return;
+    memcpy(ms.pData, partCpu_.data(), (size_t)n * 48); ctx_->Unmap(partBuf_, 0);
+    float bf[4] = {};
+    ctx_->IASetInputLayout(nullptr); ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx_->OMSetBlendState(blendPremul_, bf, 0xffffffff); ctx_->OMSetDepthStencilState(dsNoWrite_, 0);
+    ctx_->VSSetShader(vsPart_[mv ? 1 : 0], nullptr, 0); ctx_->PSSetShader(psPart_, nullptr, 0);
+    ctx_->VSSetShaderResources(9, 1, &partSrv_);
+    ID3D11ShaderResourceView* lightVs[4] = {csmSrv_, cpSrv_, skySrv_, irrSrv_};   // per-vertex particle lighting
+    ctx_->VSSetShaderResources(0, 4, lightVs);
+    // smallest drawn radius: ~1.3 pixels (angular size of a pixel from the first view's projection)
+    const View& v0 = fp_.views[0];
+    const float pixAng = 2.0f / std::max(1e-3f, v0.proj.m[1][1] * std::max(1.0f, v0.vp.Height * resScale_));
+    CbObj o{}; o.matP = {pixAng * 1.3f, 0, 0, 0};
+    const int nv = (int)p.views.size();
+    if (mv) {
+        ctx_->RSSetViewports((UINT)p.vps.size(), p.vps.data());
+        for (int v = 0; v < nv; v++) o.drawInfo[0] |= (uint32_t)v << (4 * v);
+        o.drawInfo[1] = (uint32_t)nv;
+        Upload(ctx_, cbObj_, &o);
+        ctx_->VSSetConstantBuffers(2, 1, &cbObj_); ctx_->PSSetConstantBuffers(2, 1, &cbObj_);
+        ctx_->DrawInstanced(6, (UINT)(n * nv), 0, 0); drawCallsCur_++;
+    } else {
+        for (int v = 0; v < nv; v++) {
+            ctx_->RSSetViewports(1, &p.vps[v]); o.drawInfo[0] = (uint32_t)v; o.drawInfo[1] = 1; Upload(ctx_, cbObj_, &o);
+            ctx_->VSSetConstantBuffers(2, 1, &cbObj_); ctx_->PSSetConstantBuffers(2, 1, &cbObj_);
+            ctx_->DrawInstanced(6, (UINT)n, 0, 0); drawCallsCur_++;
+        }
+    }
+    ID3D11ShaderResourceView* nul = nullptr; ctx_->VSSetShaderResources(9, 1, &nul);
+    ctx_->VSSetShaderResources(0, 1, &nul); ctx_->VSSetShaderResources(1, 1, &nul); ctx_->VSSetShaderResources(3, 1, &nul);
+    ctx_->OMSetBlendState(blendOff_, bf, 0xffffffff); ctx_->OMSetDepthStencilState(dsLess_, 0);
+}
+
 void Renderer::PostPass() {
     ID3D11ShaderResourceView* nulls[8] = {};
     ctx_->PSSetShaderResources(0, 8, nulls);
@@ -1179,6 +1280,64 @@ void Renderer::PostPass() {
     ctx_->VSSetShader(vsFull_, nullptr, 0);
     float bf[4] = {};
     CbPost cp{};
+    // ---- post-fx constants: translational motion blur (the eye's travel over the shutter time, rotation
+    // excluded: the eyes stabilise that) and the sun in each main view ----
+    {
+        const double t = fp_.time; const V3 eye = fp_.views[0].eye;
+        if (prevEyeT_ >= 0 && t > prevEyeT_ + 1e-4) {
+            V3 v = (eye - prevEye_) / (t - prevEyeT_);
+            if (Len(v) > 120) v = eyeVel_;                         // teleport (reset): keep the old estimate
+            eyeVel_ = eyeVel_ + (v - eyeVel_) * std::min(1.0, (t - prevEyeT_) / 0.04);
+        }
+        if (t != prevEyeT_) { prevEye_ = eye; prevEyeT_ = t; }
+        CbFx fx{};
+        const int nv = std::min(3, (int)fp_.views.size());
+        const V3 d = eyeVel_ * kShutter;
+        const M4 T = M4::Translate((float)d.x, (float)d.y, (float)d.z);
+        const bool fxOk = depthSrv_ != nullptr;
+        for (int v = 0; v < nv; v++) {
+            const View& vw = fp_.views[v];
+            fx.prevVP[v] = T * vw.viewProj;
+            fx.rect[v] = {vw.vp.TopLeftX * resScale_, vw.vp.TopLeftY * resScale_, vw.vp.Width * resScale_, vw.vp.Height * resScale_};
+            // sun position (direction: w = 0); visibility fades out as it leaves the screen
+            const V3 s = Norm(fp_.sunDir);
+            const M4& m = vw.viewProj;
+            double cx = s.x * m.m[0][0] + s.y * m.m[1][0] + s.z * m.m[2][0], cy = s.x * m.m[0][1] + s.y * m.m[1][1] + s.z * m.m[2][1];
+            double cw = s.x * m.m[0][3] + s.y * m.m[1][3] + s.z * m.m[2][3];
+            float vis = 0, nx = 0, ny = 0;
+            if (cw > 1e-4) { nx = (float)(cx / cw); ny = (float)(cy / cw); vis = (float)Clamp(2.2 - std::max(std::fabs(nx), std::fabs(ny)), 0.0, 1.0); }
+            vis *= (float)Smoothstep(-0.02, 0.08, s.y);
+            // motion blur weight: the side screens (peripheral vision, where speed is read); the centre screen
+            // only on Ultra (gaze stays sharp ahead, and it saves a third of the cost on High)
+            const float w = nv == 3 ? (v == 1 ? (q_.motionBlur >= 10 ? 0.5f : 0.0f) : 1.0f) : 0.8f;
+            fx.sun[v] = {nx, ny, vis, w};
+        }
+        fx.worldToCar = Inverse(fp_.carWorld);
+        bool sunSeen = false; for (int v = 0; v < nv; v++) sunSeen |= fx.sun[v].z > 0;
+        shaftsOn_ = fxOk && q_.sunShafts && psShaftMask_ && psShaftBlur_ && sunSeen && !(kFxDbg & 2);   // only while a screen sees the sun
+        fx.fx = {(float)(fxOk && !(kFxDbg & 1) ? q_.motionBlur : 0), 1.0f, shaftsOn_ ? 0.38f : 0.0f, q_.grain};
+        fx.fx2 = {(float)nv, (float)w_, (float)h_, 0.05f / 2.2f};   // w: reversed-Z depth of points nearer than 2.2 m (near plane 0.05 m)
+        Upload(ctx_, cbFx_, &fx);
+        ctx_->PSSetConstantBuffers(4, 1, &cbFx_);
+    }
+    // ---- sun shafts: sky (depth = far) near the sun at quarter resolution, radially blurred toward the sun ----
+    const bool shafts = shaftsOn_;
+    if (shafts) {
+        ctx_->OMSetBlendState(blendOff_, bf, 0xffffffff);
+        D3D11_VIEWPORT vp{0, 0, (float)shaftW_, (float)shaftH_, 0, 1}; ctx_->RSSetViewports(1, &vp);
+        ctx_->OMSetRenderTargets(1, &shaftRtv_[0], nullptr);
+        cp.a = {1.0f / w_, 1.0f / h_, resScale_, resScale_}; Upload(ctx_, cbPost_, &cp);
+        ID3D11ShaderResourceView* s3[3] = {hdrSrv_, nullptr, depthSrv_};
+        ctx_->PSSetShaderResources(0, 3, s3);
+        ctx_->PSSetShader(psShaftMask_, nullptr, 0); ctx_->Draw(3, 0);
+        ctx_->PSSetShaderResources(0, 3, nulls);
+        ctx_->OMSetRenderTargets(1, &shaftRtv_[1], nullptr);
+        cp.a = {1.0f / shaftW_, 1.0f / shaftH_, resScale_, resScale_}; Upload(ctx_, cbPost_, &cp);
+        ctx_->PSSetShaderResources(0, 1, &shaftSrv_[0]);
+        ctx_->PSSetShader(psShaftBlur_, nullptr, 0); ctx_->Draw(3, 0);
+        ctx_->PSSetShaderResources(0, 1, nulls);
+        ctx_->OMSetRenderTargets(0, nullptr, nullptr);
+    }
     if (q_.bloom) {
         for (int i = 0; i < kBloom; i++) {
             ctx_->OMSetBlendState(blendOff_, bf, 0xffffffff);
@@ -1216,11 +1375,14 @@ void Renderer::PostPass() {
     D3D11_VIEWPORT full{0, 0, (float)w_, (float)h_, 0, 1};
     ctx_->RSSetViewports(1, &full);
     cp.a = {1.0f / w_, 1.0f / h_, resScale_, resScale_}; cp.b = {(float)frame_, (float)w_, (float)h_, q_.bloom ? 1.f : 0.f}; Upload(ctx_, cbPost_, &cp);
-    ID3D11ShaderResourceView* srcs[2] = {hdrSrv_, bloomSrv_[0]};
-    ctx_->PSSetShaderResources(0, 2, srcs);
-    ctx_->PSSetShader(psTone_, nullptr, 0);
+    // depth only when the motion blur reads it (binding a compressed MSAA depth buffer can cost a decompress)
+    const bool mbOn = q_.motionBlur > 0 && !(kFxDbg & 1);
+    ID3D11ShaderResourceView* srcs[4] = {hdrSrv_, bloomSrv_[0], mbOn ? depthSrv_ : nullptr, shafts ? shaftSrv_[1] : nullptr};
+    ctx_->PSSetShaderResources(0, 4, srcs);
+    const bool toneFx = psToneFx_ && (q_.motionBlur > 0 || shafts || q_.grain > 0);
+    ctx_->PSSetShader(toneFx ? psToneFx_ : psTone_, nullptr, 0);
     ctx_->Draw(3, 0);
-    ctx_->PSSetShaderResources(0, 2, nulls);
+    ctx_->PSSetShaderResources(0, 4, nulls);
 }
 
 void Renderer::UpdateTimers() {
