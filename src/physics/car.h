@@ -31,6 +31,9 @@ struct Wheel {
     double tempSurf = 35, tempCore = 35, tempCarcass = 35, pressure = 1.40, gripT = 1.0;
     double heatAcc = 0;          // sliding friction energy this tick (J), from the substeps
     int surface = SURF_ASPHALT, hint = -1;
+    // surface map at the contact (asphalt only): grip multiplier applied, road type, roughness 0.5..1.8,
+    // transverse-joint crossings (audio thump), depth 0..1 of the last joint
+    double gripMul = 1, roadRough = 1, seamDepth = 0; int roadType = 0, seamHits = 0; bool onSeam = false;
     double pen = 0;
     bool contact = false;
 };

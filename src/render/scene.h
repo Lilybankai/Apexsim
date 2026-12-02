@@ -29,6 +29,7 @@ private:
     void BuildTerrain(Renderer& r, const Track& t);
     void BuildWalls(Renderer& r, const Track& t);
     int road_ = -1, kerbs_ = -1, ground_ = -1;
+    int surfTex_ = -1, surfRowTex_ = -1, surfRows_ = 0;  // road surface map textures (t38 / t39)
     int verge_ = -1, vergeDirt_ = -1, vergeGravel_ = -1, walls_ = -1, fences_ = -1, fencePosts_ = -1;
     bool terrain_ = false;
     Vegetation vegetation_;

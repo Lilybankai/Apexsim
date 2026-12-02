@@ -436,7 +436,8 @@ private:
     OnePole roughAM, gust, scrAM, absGate, road1L, road1R, wind1L, wind1R, gravAM;
     float ngRoad = 1, ngWind = 1, ngRough = 1, ngScr = 1, ngCr = 1, ngGrav = 1;
     float kph = 0, phW1 = 0, phW2 = 0, phShaft = 0, absPh = 0, absBz = 0, absHold = 0, wallHold = 0, phScr = 0, gravRate = 0;
-    float crEnv = 0, crDec = 0, impAmp = 0, bumpPrev[4] = {};
+    float crEnv = 0, crDec = 0, impAmp = 0, bumpPrev[4] = {}, roughS = 1;
+    int seamPrev[4] = {};
     Burst impact, knockL, knockR, absClick, clunk;
     Rng nL{0x1234567u}, nR{0x7654321u};
     int lastImpacts = 0, lastGearChanges = 0;
@@ -570,7 +571,7 @@ void AudioSynth::Control(const AudioFrame& f) {
     const int gear = f.gear;
 
     // first block: adopt the counters so a mid-session start does not fire stale events
-    if (!started) { started = true; lastImpacts = f.impacts; lastGearChanges = f.gearChanges; rpm.s = rpm.v = rpmIn; }
+    if (!started) { started = true; lastImpacts = f.impacts; lastGearChanges = f.gearChanges; rpm.s = rpm.v = rpmIn; for (int i = 0; i < 4; i++) seamPrev[i] = f.seamHits[i]; }
 
     // ---------------- engine ----------------
     // Rev limiter: the physics flag flickers at the sim rate and we only see ~1 snapshot per buffer, so
@@ -740,19 +741,23 @@ void AudioSynth::Control(const AudioFrame& f) {
     }
 
     // ---------------- ambient ----------------
-    int nC = 0; float onTar = 0, onRough = 0, onGrav = 0, kL = 0, kR = 0;
+    int nC = 0, nRg = 0; float onTar = 0, onRough = 0, onGrav = 0, kL = 0, kR = 0, rgh = 0;
     for (int i = 0; i < 4; i++) {
         if (!f.contact[i]) continue;
         nC++;
         int sf = f.surface[i];
         onTar += (sf == S_ASPHALT || sf == S_KERB); onRough += (sf == S_GRASS || sf == S_DIRT); onGrav += (sf == S_GRAVEL);
+        if (sf == S_ASPHALT) { rgh += Fin(f.roadRough[i], 0.3f, 2.5f); nRg++; }
         if (sf == S_KERB) { if (i == 0 || i == 2) kL += 0.5f; else kR += 0.5f; }
     }
     const float inv = nC ? 1.f / 4 : 0.f;
     const float vN = Clampf(spd / 70, 0, 1.4f);
-    road.Go(0.022f * std::pow(vN, 1.3f) * (0.5f + 0.5f * onTar * inv) * pf, C(0.05f));
-    // road roar: 3-pole low-passed noise, energy mostly < 500 Hz (brown-ish, no hiss)
-    float fr = std::fmin(70 + 2.2f * spd, 350.f); roadL.Set(fr, 0.6f, fs); roadR.Set(fr * 1.07f, 0.6f, fs); road1L.Set(fr * 1.2f, fs); road1R.Set(fr * 1.3f, fs); ngRoad = NG(fr * 0.9f);
+    roughS += ((nRg ? rgh / nRg : roughS) - roughS) * C(0.3f);          // surface roughness, ~0.3 s smoothing
+    const float rMul = Clampf(0.70f + 0.30f * roughS, 0.85f, 1.25f);     // fresh ~0.9 .. old Mountain ~1.2 (+2.5 dB road)
+    road.Go(0.022f * std::pow(vN, 1.3f) * (0.5f + 0.5f * onTar * inv) * rMul * pf, C(0.05f));
+    // road roar: 3-pole low-passed noise, energy mostly < 500 Hz (brown-ish, no hiss); a rougher surface
+    // opens the filter slightly (grittier), still capped at 420 Hz
+    float fr = std::fmin((70 + 2.2f * spd) * Clampf(0.9f + 0.12f * roughS, 0.95f, 1.12f), 420.f); roadL.Set(fr, 0.6f, fs); roadR.Set(fr * 1.07f, 0.6f, fs); road1L.Set(fr * 1.2f, fs); road1R.Set(fr * 1.3f, fs); ngRoad = NG(fr * 0.9f);
     // kerbs: rounded transverse ridges every 0.5 m -> rumble at speed / 0.5 Hz (per side)
     const float kerbSp = SStep(1, 25, spd) * pf;
     kerbL.Go(0.30f * kL * kerbSp, C(0.03f)); kerbR.Go(0.30f * kR * kerbSp, C(0.03f));
@@ -783,6 +788,15 @@ void AudioSynth::Control(const AudioFrame& f) {
     }
     if (f.wallContact && !paused) wallHold = 0.06f; else wallHold -= dtB;
     scrape.Go(wallHold > 0 ? 0.25f * SStep(0.5f, 15, spd) : 0.f, C(0.03f));
+    // paving joints: one soft low thump per wheel crossing (no rhythm unless the joints have one)
+    for (int i = 0; i < 4; i++) {
+        if (f.seamHits[i] != seamPrev[i]) {
+            seamPrev[i] = f.seamHits[i];
+            float amp = 0.30f * Clampf(f.seamDepth[i], 0, 1) * SStep(4, 45, spd) * (i < 2 ? 1.f : 0.8f) * pf;
+            Burst& k = (i == 0 || i == 2) ? knockL : knockR;
+            if (amp > 0.01f && amp > k.env * k.amp) k.Fire(amp, 0.004f, fs);
+        }
+    }
     // suspension knocks / kerb thumps from |travelVel| peak-hold jumps
     for (int i = 0; i < 4; i++) {
         float bp = Fin(f.bumpPeak[i], 0, 20);

@@ -16,7 +16,7 @@ set "LOPT=/LTCG"
 if /i "%1"=="debug" ( set "OPT=/Od /Zi" & set "LOPT=/DEBUG" )
 set "CF=/nologo /std:c++20 %OPT% /EHsc /W3 /MT /MP /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /Ithird_party\imgui"
 
-set CORE=src\core\ini.cpp src\physics\car_params.cpp src\physics\tyre.cpp src\physics\car.cpp src\track\track.cpp src\track\track_load.cpp src\sim\autopilot.cpp src\sim\assist.cpp
+set CORE=src\core\ini.cpp src\physics\car_params.cpp src\physics\tyre.cpp src\physics\car.cpp src\track\track.cpp src\track\track_load.cpp src\track\surface_map.cpp src\track\racing_line.cpp src\sim\autopilot.cpp src\sim\assist.cpp
 
 rem ---- physics test (headless) ----
 cl %CF% tools\physics_test.cpp %CORE% src\ffb\ffb.cpp /Fo:build\obj\ /Fe:build\physics_test.exe /link %LOPT% || goto :fail

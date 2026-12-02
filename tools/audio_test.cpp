@@ -378,6 +378,9 @@ static double EnvelopeRate(const std::vector<float>& pcm, size_t f0, int ms, dou
     return PeakHz(s, lo, hi);
 }
 
+static double BandPow(const Spec& s, double lo, double hi);
+struct ModResult { double depth = 0, rate = 0, peak = 0, conc = 0; };
+static ModResult EnvMod(const std::vector<float>& pcm, size_t f0, size_t f1);
 static void AmbientChecks() {
     printf("\n== Ambient ==\n");
     {
@@ -394,6 +397,35 @@ static void AmbientChecks() {
         Spec s = Spectrum(b.pcm, f0 + 48000 - 32768, 32768);
         double l = Rms(b.pcm, f0 + 9600, f0 + 48000, 0), r = Rms(b.pcm, f0 + 9600, f0 + 48000, 1);
         printf("  kerb (left wheels) at 25 m/s: rumble fundamental %.1f Hz (expect speed/0.5 = 50.0), L-R %+.1f dB\n", PeakHz(s, 20, 150), Db(l) - Db(r));
+        b.Done();
+    }
+    { // M7 surface map: rough old surface a little louder/grittier, no hiss, no periodic modulation; joints thump
+        double rms[2], cen[2], hf[2], mod[2];
+        for (int k = 0; k < 2; k++) {
+            Bus b; b.Init(0, 0, 1);
+            AudioFrame f = BaseFrame(); f.speed = 30;
+            for (int i = 0; i < 4; i++) { f.wheelSpeed[i] = 30; f.roadRough[i] = k ? 1.6f : 0.65f; }
+            size_t f0 = Hold(b, f, 2.0);
+            Spec s = Spectrum(b.pcm, f0 + 96000 - 32768, 32768);
+            rms[k] = Rms(b.pcm, f0 + 48000, f0 + 96000); cen[k] = Centroid(s, 20, 10000);
+            hf[k] = 10 * std::log10((BandPow(s, 2000, 10000) + 1e-20) / (BandPow(s, 20, 10000) + 1e-20));
+            mod[k] = EnvMod(b.pcm, f0 + 48000, f0 + 96000).depth;
+            b.Done();
+        }
+        double dB = Db(rms[1]) - Db(rms[0]);
+        bool ok = dB > 0.5 && dB < 3.5 && hf[1] < hf[0] + 3 && mod[1] < mod[0] + 0.02; // louder, no extra hiss, no added modulation
+        printf("  road surface (30 m/s, ambient bus): rough old surface vs fresh %+.1f dB, centroid %.0f vs %.0f Hz, >2 kHz share %.0f vs %.0f dB, envelope modulation %.3f vs %.3f -> %s\n",
+               dB, cen[1], cen[0], hf[1], hf[0], mod[1], mod[0], ok ? "PASS" : "FAIL");
+        Bus b; b.Init(0, 0, 1);
+        AudioFrame f = BaseFrame(); f.speed = 50;
+        for (int i = 0; i < 4; i++) f.wheelSpeed[i] = 50;
+        size_t f0 = Hold(b, f, 0.5);
+        double quiet = Peak(b.pcm, f0 + 12000, f0 + 24000);
+        for (int i = 0; i < 4; i++) { f.seamHits[i] = 1; f.seamDepth[i] = 0.9f; }
+        size_t f1 = Hold(b, f, 0.3);
+        double thump = Peak(b.pcm, f1, f1 + 4800);
+        bool ok2 = thump > quiet * 1.15 && thump < 0.9;
+        printf("  paving joint thump: peak %.3f vs road %.3f (x%.2f) -> %s\n", thump, quiet, thump / std::max(1e-9, quiet), ok2 ? "PASS" : "FAIL");
         b.Done();
     }
     printf("  wind/road vs speed (ambient bus, asphalt, no slip):\n");
@@ -792,7 +824,6 @@ static void RealSetChecks() {
 // mean (the equivalent sine AM depth), rate = strongest bin, peak = that bin / median bin, conc = share of the
 // band power within +-0.4 Hz of it. A periodic whoop is deep AND concentrated; random grain texture spreads.
 // (The old loop engine measured depth 0.2-0.4 at 0.5 Hz or 4-8 Hz; target < 0.12, no dominant peak.)
-struct ModResult { double depth = 0, rate = 0, peak = 0, conc = 0; };
 static ModResult EnvMod(const std::vector<float>& pcm, size_t f0, size_t f1) {
     std::vector<double> env; const int W = 1920;
     std::vector<double> hw(W); double hs = 0; for (int i = 0; i < W; i++) { hw[i] = 0.5 - 0.5 * std::cos(2 * kPi * (i + 0.5) / W); hs += hw[i]; }

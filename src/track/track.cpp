@@ -1,4 +1,6 @@
 #include "track.h"
+#include "racing_line.h"
+#include <cstdio>
 #include <cmath>
 #include <cfloat>
 #include <cstdint>
@@ -220,6 +222,18 @@ V3 Track::At(double s, double t, V3* fwd) const {
     return p + r * t + V3{0, -std::tan(bank) * t, 0};
 }
 
+void Track::BuildLineAndSurface(const std::string& lineCsv, const SurfaceConfig& cfg) {
+    std::string why;
+    lineBaked = !lineCsv.empty() && LoadRacingLine(lineCsv, *this, line, &lineV, &why);
+    if (lineBaked) lineNote = "baked optimised line (" + lineCsv + ")";
+    if (!lineBaked) {
+        lineNote = lineCsv.empty() ? "minimum-curvature line" : why + ", using the minimum-curvature line";
+        std::vector<double> lo, hi; RacingLineBounds(*this, lo, hi);
+        MinCurvatureLine(*this, lo, hi, line); lineV.clear();
+    }
+    surf.Build(*this, line, cfg);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Test track: closed Catmull-Rom loop through control points, flat. Width 12 m, kerbs on corners.
 // ---------------------------------------------------------------------------------------------
@@ -276,5 +290,6 @@ Track MakeTestTrack() {
     tr.groundY = 0;
     tr.startPos = tr.At(60, 0, nullptr);
     tr.startYaw = 0; // main straight heads +Z
+    tr.BuildLineAndSurface("", SurfaceConfig{});
     return tr;
 }

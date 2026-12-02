@@ -303,6 +303,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         track = MakeTestTrack();
         trackName = "test";
     }
+    Log("track: %s, %.0f m, racing line: %s, surface map %d rows (hash %08x)", track.name.c_str(), track.length, track.lineNote.c_str(), track.surf.Rows(), track.surf.Hash());
     Log("track: %s, %.0f m, %d walls, terrain %dx%d", track.name.c_str(), track.length, (int)track.walls.size(), track.hfNx, track.hfNz);
     bool flatTest = track.hf.empty();
     CarParams cp; cp.Load(DataDir() + "cars\\bmw_m4_gt3\\car.ini");

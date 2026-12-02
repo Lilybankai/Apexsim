@@ -33,12 +33,10 @@ void Scene::Build(Renderer& r, const Track& t, const CarParams& cp) {
 // ---------------- road + kerbs: lateral subdivisions carry the baked racing-line rubber and edge AO ----------------
 void Scene::BuildRoad(Renderer& r, const Track& t, const CarParams& cp) {
     const int n = (int)t.pts.size();
-    // racing line from the autopilot's minimum-curvature solver (same line the AI drives)
+    // the track's racing line (same line the AI drives and the surface map rubbers in)
     std::vector<double> line(n, 0.0);
     {
-        Car car; car.Init(cp, &t);
-        Autopilot ap; ap.Build(t, car);
-        if ((int)ap.LineOffsets().size() == n) line = ap.LineOffsets();
+        if ((int)t.line.size() == n) line = t.line;
         // smooth a little: rubber is laid by many cars on slightly different lines
         std::vector<double> sm(n);
         for (int i = 0; i < n; i++) { double a = 0; for (int k = -6; k <= 6; k++) a += line[(i + k + n) % n]; sm[i] = a / 13; }
@@ -67,6 +65,13 @@ void Scene::BuildRoad(Renderer& r, const Track& t, const CarParams& cp) {
             m.i.insert(m.i.end(), {a, c, d, a, d, b});
         }
         road_ = r.CreateMesh(m, 120);
+    }
+    // road surface map -> textures (the exact bytes the tyres and audio sample): t38 cells, t39 per-row age
+    if (!t.surf.Empty()) {
+        surfTex_ = r.CreateTexture(SurfaceMap::kCols, t.surf.Rows(), t.surf.Cells().data(), false, true);
+        surfRowTex_ = r.CreateTexture(1, t.surf.Rows(), t.surf.RowData().data(), false, true);
+        if (surfTex_ >= 0 && surfRowTex_ >= 0) { r.SetUserTexture(1, surfTex_); r.SetUserTexture(2, surfRowTex_); surfRows_ = t.surf.Rows(); }
+        else surfTex_ = -1;
     }
     {
         MeshCPU m;
@@ -291,6 +296,7 @@ void Scene::BuildWalls(Renderer& r, const Track& t) {
 void Scene::Draw(Renderer& r, const RenderState& s, const CarParams& cp, const SimStatus& st) {
     (void)st;
     Material road; road.id = MAT_ASPHALT;
+    if (surfTex_ >= 0) { road.p0 = 1.0f / surfRows_; road.p1 = (float)SurfaceMap::kRowStep; road.p2 = 1; }
     r.Draw(road_, M4::Identity(), road);
     Material kerb; kerb.id = MAT_KERB;
     r.Draw(kerbs_, M4::Identity(), kerb);

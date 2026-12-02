@@ -24,6 +24,7 @@ inline void AudioFrameFromCar(const Car& c, double pedal, AudioFrame& f, double 
         f.alphaDeg[i] = (float)w.alphaDeg; f.fz[i] = (float)w.fz; f.travelVel[i] = (float)w.travelVel;
         f.wheelSpeed[i] = (float)(w.omega * r); f.surface[i] = w.surface; f.contact[i] = w.contact;
         f.bumpPeak[i] = (float)std::fmax(std::fabs(w.travelVel), f.bumpPeak[i] * decay);
+        f.roadRough[i] = (float)w.roadRough; f.seamHits[i] = w.seamHits; f.seamDepth[i] = (float)w.seamDepth;
     }
     f.propRpm = (float)(0.5 * (c.w[RL].omega + c.w[RR].omega) * p.finalDrive * 60.0 / (2 * kPi));
     f.impacts = t.wallHits; f.impactSpeed = (float)t.lastImpact; f.wallContact = t.wallContact;

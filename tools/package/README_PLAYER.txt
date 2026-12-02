@@ -105,7 +105,9 @@ Track data (data/tracks/bathurst):
   Map data (c) OpenStreetMap contributors, available under the Open Database License (ODbL) 1.0:
   https://www.openstreetmap.org/copyright . The track centreline and wall files are a Derivative
   Database of OpenStreetMap and are made available under the ODbL.
-  Elevation: SRTM GL1 (NASA / USGS, public domain), via the OpenTopoData API.
+  Elevation: NSW 5 m Elevation DEM, (c) Spatial Services, NSW Department of Customer Service,
+  licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Cross-check: SRTM GL1
+  (NASA / USGS, public domain), via the OpenTopoData API.
   Details: data/tracks/bathurst/CREDITS.txt
 
 Textures (data/textures): CC0 1.0 scans from Poly Haven and ambientCG (Lennart Demes), with thanks.

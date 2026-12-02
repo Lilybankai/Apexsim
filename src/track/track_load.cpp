@@ -3,10 +3,13 @@
 //   walls.csv   x0,z0,x1,z1,height,fenceHeight
 //   terrain.bin "APXT" nx nz x0 z0 cell yBaseAsl + nx*nz floats (row-major z, x)
 //   track.ini   [track] name, start_s, elev_base_asl, air_density   [pits] x0,z0,x1,z1
+//               [surface] age = s:age, s:age, ... (surface age knots 0..1 along s), seed
+//   line.csv    optional baked racing line (physics_test -bakeline), ignored when stale
 #include "track.h"
 #include "../core/ini.h"
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 
 static bool ReadCsv(const std::string& path, int minCols, std::vector<std::vector<double>>& rows) {
     FILE* f = fopen(path.c_str(), "r");
@@ -66,6 +69,20 @@ bool LoadTrack(const std::string& dir, Track& tr, std::string& err) {
         tr.pitA = V3{ini.Get("pits", "x0", 0), 0, ini.Get("pits", "z0", 0)};
         tr.pitB = V3{ini.Get("pits", "x1", 0), 0, ini.Get("pits", "z1", 0)};
     }
+    SurfaceConfig sc;
+    sc.seed = (uint32_t)ini.Get("surface", "seed", 1);
+    {
+        std::string a = ini.GetS("surface", "age", "");
+        for (const char* p = a.c_str(); *p;) {
+            char* e; double sv = strtod(p, &e); if (e == p) break; p = e;
+            while (*p == ' ') p++;
+            if (*p != ':') break; p++;
+            double av = strtod(p, &e); if (e == p) break; p = e;
+            sc.ageS.push_back(sv); sc.ageV.push_back(av);
+            while (*p == ',' || *p == ' ') p++;
+        }
+    }
+    tr.BuildLineAndSurface(dir + "line.csv", sc);
     tr.startS = ini.Get("track", "start_s", 20);
     V3 fw; tr.startPos = tr.At(tr.startS, -1.5, &fw); // grid slot slightly left of centre
     tr.startYaw = std::atan2(fw.x, fw.z);

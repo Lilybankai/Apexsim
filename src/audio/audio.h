@@ -53,6 +53,10 @@ struct AudioFrame {
     // 2-3 ms suspension spike would usually be missed; the hold makes knocks/kerb thumps reliable.
     // Needs the SAME AudioFrame object passed to AudioFrameFromCar every tick (it reads its old value).
     float bumpPeak[4] = {};
+    // ---- M7 road surface map (asphalt contact only) ----
+    float roadRough[4] = {1, 1, 1, 1}; // texture roughness 0.5..1.8 (old patched surface > fresh asphalt)
+    int   seamHits[4] = {};           // increments when the wheel rolls over a paving joint (thump)
+    float seamDepth[4] = {};          // 0..1 how deep the last joint was
 };
 
 // Offline diagnostics (tests): counted since the last reset.

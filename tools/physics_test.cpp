@@ -10,6 +10,7 @@
 #include <vector>
 #include "../src/ffb/ffb.h"
 #include "../src/core/ini.h"
+#include "../src/track/racing_line.h"
 
 static const double DT = 0.001;
 static CarParams gP;
@@ -17,6 +18,7 @@ static std::string gTrace; // physics_test.exe -trace <test>: print a time serie
 static std::string gLapTrack; static int gLaps = 3;  // -lap <track>: only run headless autopilot laps of data/tracks/<track>
 static double gBrakePedal = 1; // -pedal x: brake trace with a partial pedal and ABS off (passive pitch response)
 static bool gPadOnly = false;  // -pad: only the keyboard/gamepad fallback laps
+static std::string gBake;      // -bakeline <track>: optimise the racing line and write data/tracks/<track>/line.csv
 
 struct Driver {
     // simple helpers
@@ -476,6 +478,66 @@ static void TestThermal() {
     printf("\n");
 }
 
+// ---- M7 track surface ----
+// Surface map determinism: two independent loads (and a rebuild) give bit-identical maps; sampling is
+// stable across the lap seam.
+static void TestSurfaceDeterminism() {
+    static Track a, b; std::string err;
+    if (!LoadTrack(DataDir() + "tracks\\bathurst\\", a, err) || !LoadTrack(DataDir() + "tracks\\bathurst\\", b, err)) { printf("[surface map] %s\n", err.c_str()); return; }
+    uint32_t ha = a.surf.Hash(), hb = b.surf.Hash();
+    SurfaceMap c; SurfaceConfig sc; // rebuild with an explicit (different) seed must differ; same seed equal
+    sc.seed = 2; c.Build(a, a.line, sc); uint32_t hc = c.Hash();
+    double maxJump = 0;
+    for (double t = -5; t <= 5; t += 0.5) {
+        RoadSample p = a.surf.Sample(a.length - 0.01, t), q = a.surf.Sample(0.01, t);
+        maxJump = std::max(maxJump, std::fabs(p.grip - q.grip));
+    }
+    bool same = true;
+    for (int k = 0; k < 2000; k++) { double s = k * 3.1, t = std::fmod(k * 0.37, 12.0) - 6; if (a.surf.Bump(s, t, s, t) != b.surf.Bump(s, t, s, t)) same = false; }
+    bool ok = ha == hb && hc != ha && same && maxJump < 0.03 && a.surf.Rows() > 10000;
+    printf("[surface map] %d rows x %d cols, hash %08x / %08x (reload), seed 2 -> %08x, bumps identical %s, lap-seam grip jump %.4f, line: %s -> %s\n",
+           a.surf.Rows(), SurfaceMap::kCols, ha, hb, hc, same ? "yes" : "NO", maxJump, a.lineNote.c_str(), ok ? "PASS" : "FAIL");
+}
+
+// Grip multipliers per surface type (targets: rubbered +2..3 %, dusty -5..8 %, paint -10..15 %, kerb as before)
+// and micro-bump amplitudes per section (old Mountain surface bumpier than Conrod; braking zones rippled).
+static void TestSurfaceGrip() {
+    static Track t; std::string err;
+    if (!LoadTrack(DataDir() + "tracks\\bathurst\\", t, err)) { printf("[surface grip] %s\n", err.c_str()); return; }
+    double gMax[RS_COUNT], gMin[RS_COUNT]; int cnt[RS_COUNT] = {};
+    for (int k = 0; k < RS_COUNT; k++) { gMax[k] = 0; gMin[k] = 9; }
+    double rubPk = 1, dustPk = 1, paintPk = 1;
+    for (double s = 0; s < t.length; s += 1.0) {
+        int i = (int)(s / t.length * t.pts.size()) % (int)t.pts.size(); double hw = t.pts[i].halfWidth;
+        for (double tt = -hw; tt <= hw; tt += 0.05) {
+            RoadSample r = t.surf.Sample(s, tt);
+            cnt[r.type]++; gMax[r.type] = std::max(gMax[r.type], r.grip); gMin[r.type] = std::min(gMin[r.type], r.grip);
+            if (r.rubber > 0.95 && r.patch < 0.01 && r.paint == 0) rubPk = std::max(rubPk, r.grip);
+            if (r.dust > 0.95 && r.patch < 0.01 && r.paint == 0) dustPk = std::min(dustPk, r.grip);
+            if (r.paint > 0.99 && r.dust < 0.01 && r.rubber < 0.01 && r.patch < 0.01) paintPk = std::min(paintPk, r.grip);
+        }
+    }
+    printf("[surface grip] types:");
+    for (int k = 0; k < RS_COUNT; k++) printf(" %s %.1f%% (x%.3f..%.3f)", RoadTypeName(k), 100.0 * cnt[k] / std::max(1, cnt[0] + cnt[1] + cnt[2] + cnt[3] + cnt[4] + cnt[5] + cnt[6]), cnt[k] ? gMin[k] : 0, cnt[k] ? gMax[k] : 0);
+    bool ok = rubPk > 1.019 && rubPk < 1.031 && dustPk > 0.919 && dustPk < 0.951 && paintPk > 0.849 && paintPk < 0.901 && GetSurface(SURF_KERB).grip == 0.95;
+    printf("\n[surface grip] rubbered x%.3f, dusty x%.3f, paint x%.3f, kerb x%.2f -> %s\n", rubPk, dustPk, paintPk, GetSurface(SURF_KERB).grip, ok ? "PASS" : "FAIL");
+    // micro-bumps: RMS on the racing line by surface age, and in braking zones
+    double e[3] = {}, m[3] = {}; double maxAbs = 0;
+    for (double s = 0; s < t.length; s += 0.05) {
+        int i = (int)(s / t.length * t.pts.size()) % (int)t.pts.size();
+        V3 p = t.At(s, t.line[i]);
+        RoadSample r = t.surf.Sample(s, t.line[i]);
+        double h = t.surf.Bump(s, t.line[i], p.x, p.z);
+        maxAbs = std::max(maxAbs, std::fabs(h));
+        int cls = r.brake > 0.3 ? 2 : (r.age > 0.7 ? 1 : (r.age < 0.45 ? 0 : -1));
+        if (cls >= 0) { e[cls] += h * h; m[cls]++; }
+    }
+    for (int k = 0; k < 3; k++) e[k] = m[k] > 0 ? std::sqrt(e[k] / m[k]) * 1000 : 0;
+    bool ok2 = e[1] > e[0] * 1.3 && e[2] > e[0] && maxAbs < 0.008 && m[0] > 0 && m[1] > 0 && m[2] > 0;
+    printf("[surface bumps] RMS on the line: smooth/new %.2f mm, old (Mountain) %.2f mm, braking ripples %.2f mm, max |h| %.1f mm -> %s\n",
+           e[0], e[1], e[2], maxAbs * 1000, ok2 ? "PASS" : "FAIL");
+}
+
 // Headless autopilot laps of a real track (same Autopilot and recovery rules as APEXSIM -autodrive, no
 // window, runs ~20x real time): lap times, wall hits, resets, physics cost per tick.
 static void TestLap(const std::string& trackName, int laps) {
@@ -487,11 +549,25 @@ static void TestLap(const std::string& trackName, int laps) {
     bool halfway = false; int done = 0, resets = 0, wallsAtLap = 0;
     double best = 0; std::vector<double> times;
     LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
+    double lp8 = 0, lp400 = 0, prevTq = 0, rq[2] = {}, rn[2] = {}, hfE = 0, allE = 0;
+    std::vector<double> vAct(tr.pts.size(), 0), vTgt(tr.pts.size(), 0), eLat(tr.pts.size(), 0); // last lap trace (-trace lapv)
     while (done < laps && t < 200.0 * laps) {
         CarInput in = ap.Drive(c, CarInput{});
         QueryPerformanceCounter(&a); c.Step(in, DT); QueryPerformanceCounter(&b);
         cost += double(b.QuadPart - a.QuadPart) / f.QuadPart; t += DT;
         GroundHit g = tr.Query(c.pos.x, c.pos.z, c.w[0].hint);
+        { // road texture in the rim torque (straight-ish running above 100 km/h, so cornering load changes don't count)
+            double tq = c.tel.steerTorqueNm;
+            lp8 += (tq - lp8) * (DT / (1 / (2 * kPi * 8) + DT)); lp400 += (tq - lp400) * (DT / (1 / (2 * kPi * 400) + DT));
+            double hp = tq - lp8, hf = tq - lp400;
+            if (c.tel.speed > 28 && std::fabs(c.tel.latG) < 0.4 && done >= 1) {
+                double age = tr.surf.AgeAt(g.s); int k = age > 0.7 ? 1 : (age < 0.45 ? 0 : -1);
+                if (k >= 0) { rq[k] += hp * hp; rn[k]++; }
+                hfE += hf * hf; allE += hp * hp;
+            }
+            prevTq = tq;
+        }
+        if (g.seg >= 0) { vAct[g.seg] = c.tel.speed; vTgt[g.seg] = ap.target; eLat[g.seg] = ap.lineErr; }
         static int hitsSeen = 0;
         if (c.tel.wallHits != hitsSeen) {
             hitsSeen = c.tel.wallHits;
@@ -502,7 +578,7 @@ static void TestLap(const std::string& trackName, int laps) {
         double dsP = std::remainder(g.s - progS, tr.length);
         if (dsP > 15 || dsP < -15) { progS = g.s; progT = t; }
         if (c.Up().y < 0.3 || stuck > 3 || t - progT > 8) {
-            V3 fw; V3 p = tr.At(g.s, 0, &fw); c.Reset(p, std::atan2(fw.x, fw.z)); resets++; progT = t;
+            V3 fw; V3 p = tr.At(g.s, 0, &fw); c.Reset(p, std::atan2(fw.x, fw.z)); resets++; progT = t; stuck = 0; // (as the sim: the stuck timer restarts after a recovery)
         }
         if (lastS >= 0) {
             if (g.s > tr.length * 0.45 && g.s < tr.length * 0.55) halfway = true;
@@ -524,6 +600,27 @@ static void TestLap(const std::string& trackName, int laps) {
     printf("[lap %s] best flying lap %d:%06.3f (real GT3 2:01-2:05), predicted %.2f s at the autopilot margin, %.2f s at full grip, air %.2f kg/m3, wall hits %d, resets %d, physics %.3f ms/tick\n",
            trackName.c_str(), (int)(best / 60), best - 60 * (int)(best / 60), ap.predictedLap, ap.predictedFullLap, c.AirDensity(), c.tel.wallHits, resets, cost / (t / DT) * 1000);
     if (gTrace == "lap") ap.DumpProfile("lap_profile.csv");
+    if (gTrace == "lapv") { FILE* q = fopen("lap_trace.csv", "w"); if (q) { for (size_t i = 0; i < vAct.size(); i++) fprintf(q, "%.1f,%.2f,%.2f,%.3f\n", tr.pts[i].s, vAct[i], vTgt[i], eLat[i]); fclose(q); } ap.DumpProfile("lap_profile.csv"); }
+    if (rn[0] > 0 && rn[1] > 0) {
+        double sm = std::sqrt(rq[0] / rn[0]), old = std::sqrt(rq[1] / rn[1]), hfFrac = allE > 0 ? std::sqrt(hfE / allE) : 0;
+        bool ok = old > 0.05 && old < 1.5 && old > sm && hfFrac < 0.2;
+        printf("[road texture FFB] rim torque > 8 Hz RMS: smooth sections %.3f Nm, old Mountain surface %.3f Nm; > 400 Hz residue %.1f%% -> %s\n",
+               sm, old, hfFrac * 100, ok ? "PASS (noticeable, not noisy)" : "CHECK");
+    }
+}
+
+// Bake the minimum-lap-time racing line for this car into data/tracks/<track>/line.csv.
+static void BakeLine(const std::string& trackName) {
+    static Track tr; std::string err;
+    std::string dir = DataDir() + "tracks\\" + trackName + "\\";
+    if (!LoadTrack(dir, tr, err)) { printf("[bakeline] %s\n", err.c_str()); return; }
+    Car c; c.Init(gP, &tr);
+    Autopilot ap; std::vector<double> o, v;
+    LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
+    double T = ap.Optimise(tr, c, o, v);
+    QueryPerformanceCounter(&b);
+    bool ok = SaveRacingLine(dir + "line.csv", tr, o, v, T);
+    printf("[bakeline %s] predicted %.2f s at full grip, %.1f s to optimise, %s %sline.csv\n", trackName.c_str(), T, double(b.QuadPart - a.QuadPart) / f.QuadPart, ok ? "wrote" : "FAILED to write", dir.c_str());
 }
 
 // Keyboard / gamepad fallback, driven headlessly: the autopilot plays a human on a pad. Its wanted steering
@@ -534,7 +631,8 @@ static void TestPadLap(const std::string& trackName, int laps, bool digitalPedal
     static Track tr; std::string err;
     if (!LoadTrack(DataDir() + "tracks\\" + trackName + "\\", tr, err)) { printf("[pad lap] %s\n", err.c_str()); return; }
     Car c; c.Init(gP, &tr); c.Reset(tr.startPos, tr.startYaw);
-    Autopilot ap; ap.Build(tr, c);
+    // the pad / keyboard "human" keeps the pre-M7 driver: 0.69 mu0 margin on the plain minimum-curvature line: 120 ms late, 1/64 stick, on/off keys
+    Autopilot ap; ap.marginScale = 0.69 / Autopilot::kMarginLat; ap.minCurvature = true; ap.Build(tr, c);
     DriveAssists as; VirtualSteer vs; AutoShifter sh;
     double t = 0, lapStart = 0, lastS = -1, progS = 0, progT = 0, stuck = 0, thr = 0, brk = 0, best = 0;
     bool halfway = false; int done = 0, resets = 0, wallsAtLap = 0;
@@ -562,7 +660,7 @@ static void TestPadLap(const std::string& trackName, int laps, bool digitalPedal
         if (dsP > 15 || dsP < -15) { progS = g.s; progT = t; }
         if (c.Up().y < 0.3 || stuck > 3 || t - progT > 8) {
             printf("    pad reset at s=%.0f v=%.0f km/h gear %d stuck %.1f up %.2f\n", g.s, c.tel.speed * 3.6, c.gear, stuck, c.Up().y);
-            V3 fw; V3 p = tr.At(g.s, 0, &fw); c.Reset(p, std::atan2(fw.x, fw.z)); resets++; progT = t; vs.Reset();
+            V3 fw; V3 p = tr.At(g.s, 0, &fw); c.Reset(p, std::atan2(fw.x, fw.z)); resets++; progT = t; stuck = 0; vs.Reset();
         }
         if (lastS >= 0) {
             if (g.s > tr.length * 0.45 && g.s < tr.length * 0.55) halfway = true;
@@ -585,6 +683,7 @@ static void TestPadLap(const std::string& trackName, int laps, bool digitalPedal
 }
 
 int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0); // progress visible when piped / redirected
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "-trace" && i + 1 < argc) gTrace = argv[++i];
@@ -592,10 +691,12 @@ int main(int argc, char** argv) {
         else if (a == "-lap" && i + 1 < argc) gLapTrack = argv[++i];
         else if (a == "-laps" && i + 1 < argc) gLaps = atoi(argv[++i]);
         else if (a == "-pad") gPadOnly = true;
+        else if (a == "-bakeline" && i + 1 < argc) { gBake = argv[++i]; }
         else gP.Load(a);
     }
     printf("APEXSIM physics test - %s, %.0f kg\n", gP.name.c_str(), gP.mass);
     if (gPadOnly) { TestPadLap(gLapTrack.empty() ? "bathurst" : gLapTrack, 2, false); TestPadLap(gLapTrack.empty() ? "bathurst" : gLapTrack, 2, true); return 0; }
+    if (!gBake.empty()) { BakeLine(gBake); return 0; }
     if (!gLapTrack.empty()) { TestLap(gLapTrack, gLaps); return 0; }
     PrintTyre();
     TestStandstill();
@@ -615,6 +716,9 @@ int main(int argc, char** argv) {
     TestFfb();
     TestFfbCounterSteer();
     TestThermal();
+    printf("--- track surface (M7) ---\n");
+    TestSurfaceDeterminism();
+    TestSurfaceGrip();
     TestLap("bathurst", 3);
     printf("--- keyboard / gamepad fallback (M5) ---\n");
     TestPadLap("bathurst", 2, false);

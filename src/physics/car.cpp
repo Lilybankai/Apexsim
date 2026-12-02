@@ -122,7 +122,10 @@ void Car::SetTyreTemps(double c) {
 void Car::Step(const CarInput& in, double dt) {
     Shifts(in);
     const int n = 4;
-    for (int i = 0; i < n; i++) Substep(in, dt / n);
+    double stq = 0, rk = 0;
+    for (int i = 0; i < n; i++) { Substep(in, dt / n); stq += tel.steerTorqueNm; rk += tel.rackMoment; }
+    // box-average the substeps: the FFB loop samples once per tick, so 4 kHz road texture must not alias
+    tel.steerTorqueNm = stq / n; tel.rackMoment = rk / n;
     Thermal(dt);
     // telemetry
     V3 f = Fwd(), r = Right(), u = Up();
@@ -196,7 +199,21 @@ void Car::Substep(const CarInput& in, double h) {
         GroundHit g; if (track_) g = track_->Query(c.x, c.z, wh.hint); else g.surface = SURF_ASPHALT;
         wh.hint = g.seg; wh.surface = g.surface;
         const SurfaceProps& sp = GetSurface(g.surface);
-        double gh = g.h + sp.bumpAmp * RoadNoise(c.x, c.z, sp.bumpScale);
+        double gripMul = sp.grip, gh = g.h;
+        if (g.surface == SURF_ASPHALT && track_ && !track_->surf.Empty()) {
+            // shared surface map: rubbered line / dust / paint / patches -> grip; texture, joints, ripples -> height
+            RoadSample rs = track_->surf.Sample(g.s, g.t);
+            gripMul *= rs.grip;
+            gh += track_->surf.Bump(g.s, g.t, c.x, c.z);
+            wh.roadType = rs.type; wh.roadRough = rs.rough;
+            bool onSeam = rs.seam > 0.6;
+            if (onSeam && !wh.onSeam && wh.contact) { wh.seamHits++; wh.seamDepth = 0.4 + 0.6 * rs.age; }
+            wh.onSeam = onSeam;
+        } else {
+            gh += sp.bumpAmp * RoadNoise(c.x, c.z, sp.bumpScale);
+            wh.roadType = RS_ASPHALT; wh.roadRough = g.surface == SURF_ASPHALT ? 1.0 : 0.0; wh.onSeam = false;
+        }
+        wh.gripMul = gripMul;
         double d = (c.y - gh) * g.n.y;                       // centre height above ground along n
         double pen = tp.radius - d;
         wh.pen = pen;
@@ -251,7 +268,7 @@ void Car::Substep(const CarInput& in, double h) {
         V3 og = Norm(ow - g.n * Dot(g.n, ow));
         wh.camberG = std::asin(Clamp(Dot(uw, og), -1.0, 1.0)) / kDeg;
 
-        TyreOut to = tm.Eval(fz, kappa, tanA, wh.camberG, sp.grip, wh.gripT);
+        TyreOut to = tm.Eval(fz, kappa, tanA, wh.camberG, gripMul, wh.gripT);
         double fx = to.fx, fy = to.fy;
         // low-speed damping so the car sits still without buzzing
         double lowW = 1 - Smoothstep(0.5, 3.0, std::fabs(vx));

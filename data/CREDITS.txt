@@ -34,6 +34,13 @@ See data/textures/textures.txt for per-file details.
 Licence texts: https://creativecommons.org/publicdomain/zero/1.0/
                https://polyhaven.com/license   https://docs.ambientcg.com/license/
 
+Track data
+----------
+See data/tracks/<track>/CREDITS.txt. Bathurst (Mount Panorama):
+- Map data (c) OpenStreetMap contributors, ODbL 1.0 - https://www.openstreetmap.org/copyright
+- Elevation: NSW 5 m Elevation DEM, (c) Spatial Services, NSW Department of Customer Service,
+  CC BY 4.0 - https://creativecommons.org/licenses/by/4.0/ (cross-check: SRTM GL1, NASA / USGS, public domain)
+
 Build tools (not shipped)
 -------------------------
 - texconv (DirectXTex) - Microsoft Corp. - MIT licence

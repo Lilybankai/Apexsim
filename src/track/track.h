@@ -4,6 +4,7 @@
 #include <vector>
 #include <string>
 #include "../core/mathx.h"
+#include "surface_map.h"
 
 enum Surface : int { SURF_ASPHALT = 0, SURF_KERB = 1, SURF_GRASS = 2, SURF_GRAVEL = 3, SURF_DIRT = 4, SURF_COUNT };
 
@@ -59,6 +60,13 @@ public:
     double airDensity = 0;        // kg/m^3 at this venue (track.ini air_density; 0 = the car's default)
     V3 startPos; double startYaw = 0, startS = 0; // grid pose
     bool hasPits = false; V3 pitA, pitB;          // pit building footprint line (far side of the pit lane)
+    // racing line (lateral offset per point, m, + right): baked line.csv when present, else minimum curvature.
+    // The autopilot drives it, the surface map rubbers it in, the renderer shows it.
+    std::vector<double> line, lineV;              // lineV: baked predicted speed (m/s), may be empty
+    bool lineBaked = false; std::string lineNote; // where the line came from (for the log)
+    SurfaceMap surf;                              // road surface map (grip, micro-bumps, type, shader textures)
+    // racing line + surface map for this geometry (LoadTrack / MakeTestTrack call it; call again after edits)
+    void BuildLineAndSurface(const std::string& lineCsv, const SurfaceConfig& cfg);
 
     // Terrain heightfield (row-major z, x), bilinear. Empty = flat at groundY.
     std::vector<float> hf; int hfNx = 0, hfNz = 0; double hfX0 = 0, hfZ0 = 0, hfCell = 10;
